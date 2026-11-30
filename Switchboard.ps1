@@ -657,10 +657,21 @@ function Install-WslShellRunner {
     # argv values to it; all shell quoting happens on the Linux side.  That avoids
     # the PowerShell -> wsl.exe -> bash -c quoting bugs that caused the earlier
     # blank error and the extra "n" in the project name.
+    #
+    # The interactive shell reads ~/.bashrc and /etc/bash.bashrc, and a
+    # CLAUDE_CONFIG_DIR set in either would silently replace the account picked
+    # in Switchboard: the sign-in, usage and every session would all go to that
+    # folder instead. So the pick travels past the startup files as
+    # SWITCHBOARD_CONFIG_DIR and is put back right before the command runs. It
+    # stays exported, which is what the ~/.bashrc block from keep-account in the
+    # launcher helper reads in shells started further down.
     $runner = @'
 #!/usr/bin/env bash
 set -e
-exec bash -ic 'exec "$@"' bash "$@"
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    export SWITCHBOARD_CONFIG_DIR="$CLAUDE_CONFIG_DIR"
+fi
+exec bash -ic 'if [ -n "${SWITCHBOARD_CONFIG_DIR:-}" ]; then export CLAUDE_CONFIG_DIR="$SWITCHBOARD_CONFIG_DIR"; fi; exec "$@"' bash "$@"
 '@
 
     Copy-TextToWslFile -Text $runner -DestinationPath $runnerPath
@@ -691,9 +702,13 @@ function Install-WslLauncherHelper {
 set -euo pipefail
 
 usage() {
-    echo "Usage: launcher-helper.sh <accounts|mark-onboarded|delete-profile|ensure-gitignore|new-project|list|cleanup> ..." >&2
+    echo "Usage: launcher-helper.sh <accounts|mark-onboarded|delete-profile|ensure-gitignore|new-project|list|cleanup|config-dir-override|keep-account> ..." >&2
     exit 2
 }
+
+# First line of the block keep-account appends to ~/.bashrc; its presence
+# means the CLAUDE_CONFIG_DIR override is already taken care of.
+keep_marker='# >>> Switchboard: keep the Claude account picked in Switchboard >>>'
 
 # Reads one value out of a Claude JSON config, printing "" for anything
 # missing (absent file, no jq, absent key) so callers always get a full row.
@@ -978,6 +993,86 @@ PYEOF
         fi
         ;;
 
+    config-dir-override)
+        # Whether an interactive shell replaces the CLAUDE_CONFIG_DIR it was
+        # started with - the way a line in ~/.bashrc once sent every sign-in
+        # made through Switchboard to someone's Windows Claude folder. Prints
+        # nothing when it does not, or when keep-account has already handled
+        # it. Otherwise prints "forced:<value it ends up as>", then one
+        # "at:<file>:<line>: <command>" per startup-file line that touches it,
+        # found by tracing the shell's startup.
+        home="${1:-}"
+        [ -n "$home" ] || usage
+        bashrc="$home/.bashrc"
+        if [ -f "$bashrc" ] && grep -qF -- "$keep_marker" "$bashrc"; then
+            exit 0
+        fi
+
+        # Starting an interactive shell runs all of ~/.bashrc, which takes
+        # several seconds on some PCs, so a clean result is remembered until
+        # either startup file changes.
+        cache="$home/.claude-launcher/config-dir-check"
+        stamp="clean $( { stat -c '%Y' -- "$bashrc" /etc/bash.bashrc 2>/dev/null || true; } | tr '\n' ' ')"
+        if [ -f "$cache" ] && [ "$(cat -- "$cache")" = "$stamp" ]; then
+            exit 0
+        fi
+
+        # setsid gives these shells no controlling terminal. With one, an
+        # interactive shell takes the terminal over for its own process group
+        # and leaves it there, so the next shell started here would be stopped
+        # and hang; timeout runs inside that session for the same reason. The
+        # value is tagged so anything ~/.bashrc prints cannot pass for it.
+        probe="/switchboard-probe-$$"
+        raw="$(env CLAUDE_CONFIG_DIR="$probe" setsid -w timeout 20 bash -ic \
+            'printf "\n__switchboard_value__=%s\n" "${CLAUDE_CONFIG_DIR-}"' 2>/dev/null </dev/null)" || true
+        case "$raw" in
+            *__switchboard_value__=*) ;;
+            # The shell never got to the end (too slow, or no setsid): unknown
+            # is not the same as overridden, so say nothing and retry next time.
+            *) exit 0 ;;
+        esac
+        got="$(printf '%s\n' "$raw" | sed -n 's/^__switchboard_value__=//p' | tail -n 1)"
+        if [ "$got" = "$probe" ]; then
+            mkdir -p -- "$home/.claude-launcher"
+            printf '%s' "$stamp" > "$cache"
+            exit 0
+        fi
+        printf 'forced:%s\n' "$got"
+        env CLAUDE_CONFIG_DIR="$probe" PS4='+${BASH_SOURCE:-?}:${LINENO}: ' setsid -w timeout 20 bash -ixc true 2>&1 </dev/null \
+            | grep -E "^\\++[^ ]*:[0-9]+: (export |declare -[a-zA-Z]+ |unset )?'?CLAUDE_CONFIG_DIR(=|\$)" \
+            | sed -E 's/^\++/at:/' | awk -F': ' '!seen[$1]++' | head -n 5 || true
+        ;;
+
+    keep-account)
+        # Makes VS Code terminals keep the account picked in Switchboard even
+        # though a startup file sets CLAUDE_CONFIG_DIR: Switchboard passes its
+        # pick to them as SWITCHBOARD_CONFIG_DIR too, and this block at the end
+        # of ~/.bashrc puts it back. Outside Switchboard that variable is
+        # unset, so plain terminals keep the user's own line. Appended once,
+        # after a backup; the user's lines are never edited.
+        home="${1:-}"
+        [ -n "$home" ] || usage
+        bashrc="$home/.bashrc"
+        if [ -f "$bashrc" ] && grep -qF -- "$keep_marker" "$bashrc"; then
+            exit 0
+        fi
+        if [ -f "$bashrc" ]; then
+            mkdir -p -- "$home/.claude-launcher"
+            cp -p -- "$bashrc" "$home/.claude-launcher/bashrc.before-keep-account"
+        fi
+        {
+            printf '\n%s\n' "$keep_marker"
+            cat <<'BLOCK'
+# Something above (or /etc/bash.bashrc) sets CLAUDE_CONFIG_DIR, which would replace the
+# Claude account picked in Switchboard inside the VS Code terminals it opens. Switchboard
+# also passes its pick as SWITCHBOARD_CONFIG_DIR, and this puts it back. Everywhere else
+# that variable is unset and nothing changes. Delete this block to undo.
+if [ -n "${SWITCHBOARD_CONFIG_DIR:-}" ]; then export CLAUDE_CONFIG_DIR="$SWITCHBOARD_CONFIG_DIR"; fi
+# <<< Switchboard <<<
+BLOCK
+        } >> "$bashrc"
+        ;;
+
     *)
         usage
         ;;
@@ -1075,16 +1170,133 @@ function Invoke-ClaudeLogin {
     # callers wrap this function in "[void](...)", which is a capture - see
     # Start-WslInteractive for why that has to stay off the native-command
     # path.
+    $before = Get-CredentialsStamp -ConfigDir $ConfigDir
     $exitCode = Start-WslInteractive -WslArguments $wslArgs
+    $after = Get-CredentialsStamp -ConfigDir $ConfigDir
 
-    if ($exitCode -ne 0) {
-        Write-Host ""
-        Write-Host ("Claude login exited with code {0}." -f $exitCode) -ForegroundColor Yellow
-        Write-Host "The profile was kept; you can retry login later."
-        return $false
+    # Claude's own exit code is not enough: a sign-in that "succeeds" into some
+    # other folder leaves this account exactly as signed out as before.
+    if ($after -ne "" -and $after -ne $before) {
+        return $true
     }
 
-    return $true
+    # Every caller goes straight back to a menu, which clears the screen - and
+    # with it the one line in which Claude says why the sign-in failed. So the
+    # outcome stays up until a key is pressed.
+    Write-Host ""
+    if ($exitCode -ne 0) {
+        Write-Host ("The sign-in did not work (Claude exited with code {0}); Claude's message above says why." -f $exitCode) -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "Claude finished, but no sign-in was saved for this account." -ForegroundColor Yellow
+        Write-Host ("It should be in {0}/.credentials.json." -f $ConfigDir)
+    }
+    Write-Host "The account was kept - select it in the list to try again."
+    Wait-AnyKey -Message "Press any key to go back"
+    return $false
+}
+
+function Get-CredentialsStamp {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ConfigDir
+    )
+
+    # When the account's saved sign-in last changed, or "" when it has none -
+    # the same non-empty .credentials.json the account list goes by. A login
+    # only counts when this changes, since an expired account already has the
+    # file.
+    $output = @(Invoke-WslNative {
+            $null | & wsl.exe -d $Distro -- stat -c '%Y:%s' -- "$ConfigDir/.credentials.json" 2>$null
+        })
+    if ($LASTEXITCODE -ne 0 -or $output.Count -eq 0) {
+        return ""
+    }
+
+    $stamp = ([string]$output[0]).Trim()
+    if ($stamp -match ':0$') {
+        return ""
+    }
+    return $stamp
+}
+
+function Repair-ClaudeConfigDirOverride {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$HelperPath
+    )
+
+    # Switchboard picks the account by setting CLAUDE_CONFIG_DIR, and a
+    # startup file that sets it too used to win: every sign-in landed in that
+    # folder and the account stayed "not signed in" here. The runner now puts
+    # the pick back for everything Switchboard starts itself; VS Code terminals
+    # read ~/.bashrc on their own, so keep-account adds a block there that does
+    # the same. Said once - after that the helper finds its block and stops
+    # checking.
+    #
+    # Best effort, like Set-ClaudeOnboarded: if this fails, only VS Code
+    # terminals are left using the other folder.
+    try {
+        $lines = @(Invoke-WslNative {
+                $null | & wsl.exe -d $Distro -- bash $HelperPath config-dir-override $WslHome 2>$null
+            })
+        if ($LASTEXITCODE -ne 0) {
+            return
+        }
+    }
+    catch {
+        return
+    }
+
+    $forcedLine = @($lines | Where-Object { ([string]$_).StartsWith("forced:") } | Select-Object -First 1)
+    if ($forcedLine.Count -eq 0) {
+        return
+    }
+    $forced = ([string]$forcedLine[0]).Substring(7).Trim()
+    $sources = @($lines | Where-Object { ([string]$_).StartsWith("at:") } | ForEach-Object { ([string]$_).Substring(3).Trim() })
+
+    $added = $false
+    try {
+        Invoke-WslNative {
+            $null | & wsl.exe -d $Distro -- bash $HelperPath keep-account $WslHome *> $null
+        }
+        $added = ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        $added = $false
+    }
+
+    Write-Host ""
+    if ($forced) {
+        Write-Host ("Your Ubuntu shell sets CLAUDE_CONFIG_DIR to {0}:" -f $forced) -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "Your Ubuntu shell clears CLAUDE_CONFIG_DIR:" -ForegroundColor Yellow
+    }
+    if ($sources.Count -gt 0) {
+        foreach ($source in $sources) {
+            Write-Host ("  {0}" -f $source) -ForegroundColor DarkGray
+        }
+    }
+    else {
+        Write-Host "  (the line could not be pinpointed - look in ~/.bashrc and /etc/bash.bashrc)" -ForegroundColor DarkGray
+    }
+    Write-Host "That used to override the account picked here, so sign-ins went to the wrong folder"
+    Write-Host "and accounts stayed 'not signed in'. Switchboard now keeps your pick for sign-ins,"
+    Write-Host "usage, agents and sessions."
+    if ($added) {
+        Write-Host "It also added a short block at the end of ~/.bashrc so VS Code terminals keep it too."
+        Write-Host "Your own line is unchanged and plain terminals still use it. Earlier ~/.bashrc saved"
+        Write-Host "as ~/.claude-launcher/bashrc.before-keep-account."
+    }
+    else {
+        Write-Host ("Could not update ~/.bashrc, so 'claude' typed in a VS Code terminal will still use {0}." -f $forced) -ForegroundColor Yellow
+    }
+    Write-Host "Accounts that stayed 'not signed in' because of this: select each one and sign in again."
+    Write-Host ""
 }
 
 function Invoke-ClaudeUsageRefresh {
@@ -1970,8 +2182,12 @@ function New-ClaudeWorkspace {
             }
         )
         settings = [ordered]@{
+            # SWITCHBOARD_CONFIG_DIR is what the keep-account block in
+            # ~/.bashrc restores from, for when a startup file sets
+            # CLAUDE_CONFIG_DIR over this one.
             "terminal.integrated.env.linux" = [ordered]@{
-                CLAUDE_CONFIG_DIR = [string]$Profile.ConfigDir
+                CLAUDE_CONFIG_DIR      = [string]$Profile.ConfigDir
+                SWITCHBOARD_CONFIG_DIR = [string]$Profile.ConfigDir
             }
             "claudeCode.environmentVariables" = @(
                 [ordered]@{
@@ -2503,6 +2719,7 @@ try {
     Clear-HostSafe
     Write-Host "Switchboard" -ForegroundColor Cyan
     Write-Host "-----------"
+    Repair-ClaudeConfigDirOverride -WslHome $wslHome -HelperPath $helperPath
     Write-Host ""
     $loadUsageInfo = Read-ConfirmKey -Question "Load Anthropic account usage/tier info?" -DefaultYes $true
     if (-not $loadUsageInfo) {
