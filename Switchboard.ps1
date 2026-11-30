@@ -586,6 +586,8 @@ function Get-ClaudeProfiles {
             SignedIn    = ($parts.Count -ge 9 -and $parts[8] -eq "1")
             SeatTier    = $(if ($parts.Count -ge 10) { $parts[9] } else { "" })
             Expired     = ($parts.Count -ge 11 -and $parts[10] -eq "1")
+            PlanName    = $(if ($parts.Count -ge 12) { $parts[11] } else { "" })
+            RateTier    = $(if ($parts.Count -ge 13) { $parts[12] } else { "" })
             IsDefault   = ($parts[0] -eq "Default")
         }
     }
@@ -738,7 +740,7 @@ account_row() {
     local dir="$2"
     local config="$dir/.claude.json"
     local creds="$dir/.credentials.json"
-    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
         "$name" \
         "$dir" \
         "$(json_field "$config" '.oauthAccount.emailAddress')" \
@@ -749,7 +751,9 @@ account_row() {
         "$(json_field "$config" '.cachedUsageUtilization.fetchedAtMs')" \
         "$(if [ -s "$creds" ]; then echo 1; else echo 0; fi)" \
         "$(json_field "$config" '.oauthAccount.seatTier')" \
-        "$(sign_in_expired "$creds")"
+        "$(sign_in_expired "$creds")" \
+        "$(json_field "$config" '.oauthAccount.planDisplayName')" \
+        "$(json_field "$creds" '.claudeAiOauth.rateLimitTier')"
 }
 
 cmd="${1:-}"
@@ -1424,13 +1428,14 @@ function Show-Help {
     Write-Host "     Open the project itself  plain VS Code, no branch"
     Write-Host ""
     # Switchboard reads these straight from each account's own Claude files
-    # (oauthAccount.seatTier, claudeAiOauth.subscriptionType, the cached usage
-    # block); Claude Code is what refreshes them, as described here.
-    Write-Host "Plan, tier and usage" -ForegroundColor Cyan
-    Write-Host "  Shown as Claude Code last saved them for each account. Claude refetches the plan"
-    Write-Host "  and tier when it renews an account's sign-in, and on start once they are over a"
-    Write-Host "  day old. U starts Claude for every account, so it fetches fresh usage and brings"
-    Write-Host "  an old tier up to date too. When a sign-in expires (shown in orange), all of this"
+    # (see Get-PlanLabel for the plan fields, plus the cached usage block);
+    # Claude Code is what refreshes them, as described here.
+    Write-Host "Plan and usage" -ForegroundColor Cyan
+    Write-Host "  Shown as Claude Code last saved them for each account: the plan after the usage"
+    Write-Host "  (a Team seat, or a personal plan such as Max 20x), one colour per plan. Claude refetches"
+    Write-Host "  the plan when it renews an account's sign-in, and on start once it is over a day"
+    Write-Host "  old. U starts Claude for every account, so it fetches fresh usage and brings an"
+    Write-Host "  old plan up to date too. When a sign-in expires (shown in orange), all of this"
     Write-Host "  stays frozen until you select the account and sign in again."
     Write-Host ""
     Write-Host "If something is missing" -ForegroundColor Cyan
@@ -1489,17 +1494,17 @@ function New-Project {
     return $name
 }
 
-function Get-FriendlyTier {
-    param([string]$SeatTier)
+function ConvertTo-FriendlyName {
+    param([string]$Value)
 
-    if ([string]::IsNullOrWhiteSpace($SeatTier)) {
+    if ([string]::IsNullOrWhiteSpace($Value)) {
         return ""
     }
 
     # Title-case each underscore-separated word (e.g. "team_tier_1" ->
-    # "Team Tier 1") instead of hardcoding a lookup table of known tier
-    # names, so this keeps reading correctly if Anthropic adds new tiers.
-    $words = $SeatTier -split '_' | ForEach-Object {
+    # "Team Tier 1", "max" -> "Max") instead of hardcoding a lookup table of
+    # known names, so this keeps reading correctly if Anthropic adds new ones.
+    $words = $Value -split '_' | ForEach-Object {
         if ($_.Length -eq 0) { $_ }
         elseif ($_ -match '^\d+$') { $_ }
         else { $_.Substring(0, 1).ToUpperInvariant() + $_.Substring(1).ToLowerInvariant() }
@@ -1507,20 +1512,73 @@ function Get-FriendlyTier {
     return ($words -join ' ')
 }
 
+function Get-PlanLabel {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Profile
+    )
+
+    # Claude Code saves an account's plan in several fields, and each one is
+    # only filled in for some kinds of account, so the label uses the most
+    # specific one this account has and names the plan once:
+    #   oauthAccount.planDisplayName  personal plans: the name claude.ai shows ("Ultra")
+    #   oauthAccount.seatTier         Team/Enterprise seats ("team_tier_1"); null on personal plans
+    #   claudeAiOauth.subscriptionType + rateLimitTier
+    #                                 every account: the bare plan family ("max", "team"),
+    #                                 plus the usage multiplier ("default_claude_max_20x" -> "20x")
+    if (-not [string]::IsNullOrWhiteSpace([string]$Profile.PlanName)) {
+        return ([string]$Profile.PlanName).Trim()
+    }
+
+    $seat = ConvertTo-FriendlyName -Value ([string]$Profile.SeatTier)
+    if ($seat) {
+        return $seat
+    }
+
+    $label = ConvertTo-FriendlyName -Value ([string]$Profile.Plan)
+    if ($label -and ([string]$Profile.RateTier) -match '_(\d+x)$') {
+        $label = "{0} {1}" -f $label, $Matches[1]
+    }
+    return $label
+}
+
+function Get-PlanColors {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [array]$Profiles
+    )
+
+    # One colour per distinct plan, handed out in list order, so accounts on
+    # the same plan match and different plans never share a colour (until the
+    # palette runs out and wraps). Default is listed first, so its plan keeps
+    # the magenta the tier always had. The palette skips the colours that
+    # already mean something on this screen: green/yellow/red usage, orange
+    # expired, yellow not signed in, dark grey labels.
+    $palette = @("Magenta", "Cyan", "Blue", "DarkCyan", "DarkMagenta", "Gray")
+    $colors = @{}
+    foreach ($profileEntry in $Profiles) {
+        $label = Get-PlanLabel -Profile $profileEntry
+        if ($label -and -not $colors.ContainsKey($label)) {
+            $colors[$label] = $palette[$colors.Count % $palette.Count]
+        }
+    }
+    return $colors
+}
+
 function New-AccountMenuItem {
     param(
         [Parameter(Mandatory = $true)]
         $Profile,
 
-        [bool]$ShowUsage = $true
+        [bool]$ShowUsage = $true,
+
+        [hashtable]$PlanColors = @{}
     )
 
     $text = [string]$Profile.Name
     if ($Profile.Email) {
         $text = "{0}  -  {1}" -f $Profile.Name, $Profile.Email
-    }
-    if ($Profile.Plan) {
-        $text = "{0} ({1})" -f $text, $Profile.Plan
     }
 
     $segments = @()
@@ -1545,13 +1603,9 @@ function New-AccountMenuItem {
     }
 
     if (-not $ShowUsage) {
-        return [PSCustomObject]@{
-            Text     = $text
-            Segments = $segments
-        }
+        # Usage was skipped for speed, but the plan costs nothing to show.
     }
-
-    if ($Profile.SessionPct -ge 0 -or $Profile.WeekPct -ge 0) {
+    elseif ($Profile.SessionPct -ge 0 -or $Profile.WeekPct -ge 0) {
         if ($Profile.SessionPct -ge 0) {
             $segments += [PSCustomObject]@{ Text = "session "; Color = "DarkGray" }
             $segments += [PSCustomObject]@{
@@ -1578,13 +1632,13 @@ function New-AccountMenuItem {
         $segments += [PSCustomObject]@{ Text = "no usage data yet - press U to refresh"; Color = "DarkGray" }
     }
 
-    # Seat tier (e.g. "Team Standard", "Team Tier 1") - read straight out of
-    # the profile's own cached oauth account info, same as everything else
-    # above, so it is always current as of this run with no extra network
-    # call.
-    $tier = Get-FriendlyTier -SeatTier ([string]$Profile.SeatTier)
-    if ($tier) {
-        $segments += [PSCustomObject]@{ Text = ("  |  {0}" -f $tier); Color = "Magenta" }
+    # Plan, after the usage: one label from Get-PlanLabel, in the colour
+    # Get-PlanColors gave that plan.
+    $planLabel = Get-PlanLabel -Profile $Profile
+    if ($planLabel) {
+        $planColor = $(if ($PlanColors.ContainsKey($planLabel)) { $PlanColors[$planLabel] } else { "Magenta" })
+        $separator = $(if ($segments.Count -gt 0) { "  |  " } else { "" })
+        $segments += [PSCustomObject]@{ Text = ("{0}{1}" -f $separator, $planLabel); Color = $planColor }
     }
 
     return [PSCustomObject]@{
@@ -1785,9 +1839,10 @@ function Show-AccountMenu {
             }
         }
 
+        $planColors = Get-PlanColors -Profiles $profiles
         $items = @()
         foreach ($profileEntry in $profiles) {
-            $items += (New-AccountMenuItem -Profile $profileEntry -ShowUsage $showUsage)
+            $items += (New-AccountMenuItem -Profile $profileEntry -ShowUsage $showUsage -PlanColors $planColors)
         }
 
         $commands = @(
