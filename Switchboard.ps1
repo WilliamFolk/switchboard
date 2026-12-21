@@ -645,6 +645,34 @@ function Copy-TextToWslFile {
     }
 }
 
+function Test-WslFileText {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Text
+    )
+
+    # True when the WSL file already holds exactly what Copy-TextToWslFile
+    # would write. Read from Windows through \\wsl.localhost, which takes
+    # ~50 ms and no wsl.exe call: each wsl.exe call costs 0.1 s on a quiet PC
+    # and seconds on a busy one, and rewriting the two scripts Switchboard
+    # keeps in WSL took nine of them on every start. Anything unreadable
+    # counts as different, so the file is simply written as before.
+    try {
+        $windowsPath = ConvertTo-WslUncPath -Path $Path
+        if (-not [System.IO.File]::Exists($windowsPath)) {
+            return $false
+        }
+        $current = [System.IO.File]::ReadAllText($windowsPath, (New-Object System.Text.UTF8Encoding($false)))
+        return ($current -ceq $Text.Replace("`r`n", "`n"))
+    }
+    catch {
+        return $false
+    }
+}
+
 function Install-WslShellRunner {
     param(
         [Parameter(Mandatory = $true)]
@@ -674,6 +702,10 @@ fi
 exec bash -ic 'if [ -n "${SWITCHBOARD_CONFIG_DIR:-}" ]; then export CLAUDE_CONFIG_DIR="$SWITCHBOARD_CONFIG_DIR"; fi; exec "$@"' bash "$@"
 '@
 
+    if (Test-WslFileText -Path $runnerPath -Text $runner) {
+        return $runnerPath
+    }
+
     Copy-TextToWslFile -Text $runner -DestinationPath $runnerPath
     $null | & wsl.exe -d $Distro -- chmod 700 -- $runnerPath
     if ($LASTEXITCODE -ne 0) {
@@ -702,7 +734,7 @@ function Install-WslLauncherHelper {
 set -euo pipefail
 
 usage() {
-    echo "Usage: launcher-helper.sh <accounts|mark-onboarded|delete-profile|ensure-gitignore|new-project|list|cleanup|config-dir-override|keep-account> ..." >&2
+    echo "Usage: launcher-helper.sh <accounts|mark-onboarded|delete-profile|ensure-gitignore|new-project|list|cleanup|config-dir-override|keep-account|sessions> ..." >&2
     exit 2
 }
 
@@ -1073,11 +1105,73 @@ BLOCK
         } >> "$bashrc"
         ;;
 
+    sessions)
+        # What Switchboard has opened and what runs now, in one call:
+        #   W|<mtime>|<workspace file>|<folder>|<CLAUDE_CONFIG_DIR>|<folder exists 1/0>
+        #     one row per VS Code workspace Switchboard wrote. It is rewritten
+        #     on every open, so its mtime is when that was last opened.
+        #   C|<pid>|<working dir>|<CLAUDE_CONFIG_DIR, empty for ~/.claude>
+        #     one row per running Claude Code process of this user: the VS Code
+        #     extension's own binary and the CLI alike.
+        home="${1:-}"
+        [ -n "$home" ] || usage
+        ws="$home/.claude-launcher/workspaces"
+        # Starting a process costs ~25 ms under WSL, so this uses one find and
+        # one jq for all the files and bash builtins for everything else.
+        if [ -d "$ws" ] && command -v jq >/dev/null 2>&1; then
+            shopt -s nullglob
+            files=("$ws"/*.code-workspace)
+            shopt -u nullglob
+            if [ "${#files[@]}" -gt 0 ]; then
+                declare -A mtimes=()
+                while IFS=$'\t' read -r mtime file; do
+                    mtimes["$file"]="${mtime%.*}"
+                done < <(find "$ws" -maxdepth 1 -type f -name '*.code-workspace' -printf '%T@\t%p\n' 2>/dev/null || true)
+                while IFS=$'\t' read -r file folder cfg; do
+                    [ -n "$folder" ] || continue
+                    mtime="${mtimes[$file]:-}"
+                    [ -n "$mtime" ] || continue
+                    exists=0
+                    if [ -d "$folder" ]; then exists=1; fi
+                    printf 'W|%s|%s|%s|%s|%s\n' "$mtime" "${file##*/}" "${folder//|/ }" "${cfg//|/ }" "$exists"
+                done < <(jq -r '[input_filename, (.folders[0].path // ""), (.settings["terminal.integrated.env.linux"].CLAUDE_CONFIG_DIR // "")] | @tsv' "${files[@]}" 2>/dev/null || true)
+            fi
+        fi
+        for proc in /proc/[0-9]*; do
+            comm=""
+            { read -r comm < "$proc/comm"; } 2>/dev/null || continue
+            case "$comm" in
+                claude) ;;
+                # Started through its real path rather than the "claude" link,
+                # the process is named after its version.
+                [0-9]*.[0-9]*.[0-9]*)
+                    exe="$(readlink "$proc/exe" 2>/dev/null)" || continue
+                    case "$exe" in */claude/versions/*) ;; *) continue ;; esac
+                    ;;
+                *) continue ;;
+            esac
+            cwd="$(readlink "$proc/cwd" 2>/dev/null)" || continue
+            cfg=""
+            {
+                while IFS= read -r -d '' kv; do
+                    case "$kv" in CLAUDE_CONFIG_DIR=*) cfg="${kv#CLAUDE_CONFIG_DIR=}"; break ;; esac
+                done < "$proc/environ"
+            } 2>/dev/null || true
+            printf 'C|%s|%s|%s\n' "${proc#/proc/}" "${cwd//|/ }" "${cfg//|/ }"
+        done
+        ;;
+
     *)
         usage
         ;;
 esac
 '@
+
+    # Unchanged since the last start, which is nearly always: nothing to do.
+    # The leftover below went with the first rewrite after it was renamed.
+    if (Test-WslFileText -Path $helperPath -Text $helper) {
+        return $helperPath
+    }
 
     Copy-TextToWslFile -Text $helper -DestinationPath $helperPath
     $null | & wsl.exe -d $Distro -- chmod 700 -- $helperPath
@@ -1132,6 +1226,51 @@ function Set-ClaudeOnboarded {
     catch {
         # Ignore - see above.
     }
+}
+
+function Sync-SharedClaudeConfig {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ConfigDir
+    )
+
+    # Optional, per PC: when ~/.claude-shared/sync-profile.sh exists, it brings the selected
+    # account's MCP servers, skills and settings in line with the ones every account on this PC
+    # shares - that script's header says what and why. Without it nothing happens, which keeps
+    # this launcher identical on every PC. The script stays silent unless it changed something,
+    # and that is worth a pause, since the next menu clears the screen.
+    #
+    # Best effort on purpose, same as Set-ClaudeOnboarded: a failure only leaves the account as
+    # it was, so it must never take the launcher down with it.
+    $syncPath = "$WslHome/.claude-shared/sync-profile.sh"
+    try {
+        $null | & wsl.exe -d $Distro -- test -f $syncPath
+        if ($LASTEXITCODE -ne 0) {
+            return
+        }
+
+        $output = @(Invoke-WslNative {
+                $null | & wsl.exe -d $Distro -- bash $syncPath --quiet $ConfigDir 2>&1
+            })
+    }
+    catch {
+        return
+    }
+
+    $lines = @($output | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    if ($lines.Count -eq 0) {
+        return
+    }
+
+    Write-Host ""
+    Write-Host "Shared Claude setup applied to this account:" -ForegroundColor Cyan
+    foreach ($line in $lines) {
+        Write-Host ("  {0}" -f $line) -ForegroundColor DarkGray
+    }
+    Wait-AnyKey
 }
 
 function Invoke-ClaudeLogin {
@@ -1296,7 +1435,8 @@ function Repair-ClaudeConfigDirOverride {
         Write-Host ("Could not update ~/.bashrc, so 'claude' typed in a VS Code terminal will still use {0}." -f $forced) -ForegroundColor Yellow
     }
     Write-Host "Accounts that stayed 'not signed in' because of this: select each one and sign in again."
-    Write-Host ""
+    # The start screen clears the console next, so this waits to be read.
+    Wait-AnyKey
 }
 
 function Invoke-ClaudeUsageRefresh {
@@ -1439,6 +1579,73 @@ function Invoke-ClaudeConsoleSession {
     return ($exitCode -eq 0)
 }
 
+function ConvertTo-WslUncPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    # An absolute Linux path in the configured distro, as Windows reaches it.
+    return ("\\wsl.localhost\{0}{1}" -f $Distro, ($Path -replace '/', '\'))
+}
+
+function Invoke-ClaudeWindowsSession {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ConfigDir
+    )
+
+    # The Windows install of Claude Code, run straight in this PowerShell
+    # console rather than in WSL, but on the same account: CLAUDE_CONFIG_DIR
+    # points at that account's folder inside the distro through
+    # \\wsl.localhost, so sign-in, settings and history are the ones the WSL
+    # sessions use. It starts in the Windows home folder, since a Windows-side
+    # session is for working on Windows files.
+    $claude = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $claude) {
+        Write-Host ""
+        Write-Host "Claude Code is not installed on Windows ('claude' is not on PATH)." -ForegroundColor Yellow
+        Write-Host "Install it in PowerShell with: irm https://claude.ai/install.ps1 | iex" -ForegroundColor DarkGray
+        return $false
+    }
+
+    $windowsConfigDir = ConvertTo-WslUncPath -Path $ConfigDir
+    if (-not (Test-Path -LiteralPath $windowsConfigDir)) {
+        Write-Host ""
+        Write-Host ("Could not reach the account folder '{0}' from Windows." -f $windowsConfigDir) -ForegroundColor Yellow
+        return $false
+    }
+
+    $folder = $env:USERPROFILE
+
+    Write-Host ""
+    Write-Host ("Starting Claude Code in PowerShell (Windows) in '{0}'..." -f $folder) -ForegroundColor Cyan
+    Write-Host ("Account folder: {0}" -f $windowsConfigDir) -ForegroundColor DarkGray
+    Write-Host ""
+
+    # Start-Process -NoNewWindow -Wait for the same reason as
+    # Start-WslInteractive: the child gets this console's real handles even
+    # though the menu chain above captures output. The child inherits the
+    # environment, so the variable is set only around the launch.
+    $previousConfigDir = $env:CLAUDE_CONFIG_DIR
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $env:CLAUDE_CONFIG_DIR = $windowsConfigDir
+        $process = Start-Process -FilePath $claude.Source -WorkingDirectory $folder `
+            -NoNewWindow -Wait -PassThru
+    }
+    finally {
+        $env:CLAUDE_CONFIG_DIR = $previousConfigDir
+        $ErrorActionPreference = $previousEap
+    }
+
+    if (-not $process) {
+        return $false
+    }
+    return ($process.ExitCode -eq 0)
+}
+
 function New-ClaudeProfile {
     param(
         [Parameter(Mandatory = $true)]
@@ -1535,7 +1742,14 @@ function Show-PagedMenu {
 
         [string]$EmptyText = "(nothing here yet)",
 
-        [int]$StartPage = 0
+        [int]$StartPage = 0,
+
+        # The item Enter picks, wherever it is. Left at -1, Enter picks the
+        # first item on the page shown.
+        [int]$DefaultIndex = -1,
+
+        # When set, Enter runs this command key instead of picking an item.
+        [string]$EnterCommand = ""
     )
 
     # Ten entries per page so every row has its own digit: 1-9 then 0.
@@ -1591,8 +1805,27 @@ function Show-PagedMenu {
             Write-Host $command.Label -ForegroundColor DarkGray
         }
 
+        $hasDefault = ($DefaultIndex -ge 0 -and $DefaultIndex -lt $Items.Count)
+
+        $enterLabel = ""
+        if ($EnterCommand) {
+            foreach ($command in $Commands) {
+                if ([string]$command.Key -eq $EnterCommand) {
+                    $enterLabel = [string]$command.Label
+                }
+            }
+        }
+
         Write-Host ""
-        Write-Host "  press a key" -ForegroundColor DarkGray
+        if ($enterLabel) {
+            Write-Host ("  press a key   (Enter = {0})" -f $enterLabel) -ForegroundColor DarkGray
+        }
+        elseif ($hasDefault) {
+            Write-Host ("  press a key   (Enter = {0})" -f $Items[$DefaultIndex].Text) -ForegroundColor DarkGray
+        }
+        else {
+            Write-Host "  press a key" -ForegroundColor DarkGray
+        }
 
         $key = Read-MenuKey
 
@@ -1600,6 +1833,12 @@ function Show-PagedMenu {
         if ($key -eq "[") { $page--; continue }
 
         if ($key -eq "ENTER") {
+            if ($enterLabel) {
+                return [PSCustomObject]@{ Kind = "Command"; Key = $EnterCommand.ToUpperInvariant(); Page = $page }
+            }
+            if ($hasDefault) {
+                return [PSCustomObject]@{ Kind = "Item"; Index = $DefaultIndex; Page = $page }
+            }
             if ($end -gt $start) {
                 return [PSCustomObject]@{ Kind = "Item"; Index = $start; Page = $page }
             }
@@ -1629,10 +1868,15 @@ function Show-Help {
     Write-Host "Switchboard - quick guide" -ForegroundColor Cyan
     Write-Host "-------------------------" -ForegroundColor Cyan
     Write-Host ""
+    Write-Host "0. The start screen lists what is open now (green) and the last five projects"
+    Write-Host "   opened. A digit opens one again with the same account; Enter or A goes on"
+    Write-Host "   to the accounts."
     Write-Host "1. Pick a Claude account. Each has its own sign-in and settings in WSL;"
     Write-Host "   'Default' is ~/.claude. N adds an account, D deletes one, U refreshes usage."
     Write-Host ("2. Pick a project - every folder inside ~/{0}." -f $ProjectsRoot)
     Write-Host "   N on the projects screen creates a new one, ready for agents."
+    Write-Host "   C there opens Claude in WSL; P opens the Windows install of Claude in this"
+    Write-Host "   PowerShell window, on the same account, in your Windows home folder."
     Write-Host "3. In a project:"
     Write-Host "     Open a new agent         own git branch and folder, so agents work in parallel"
     Write-Host "     Resume an agent          reopen one in VS Code"
@@ -2036,7 +2280,10 @@ function Show-AccountMenu {
         # account (the slow part of opening this menu) and leaves usage/tier
         # off each row, so the menu appears as soon as the profiles are read
         # from disk. Pressing "U" always fetches on demand regardless.
-        [bool]$LoadUsageInfo = $true
+        [bool]$LoadUsageInfo = $true,
+
+        # Offers B, back to the start screen, when there was one.
+        [bool]$AllowBack = $false
     )
 
     $page = 0
@@ -2061,9 +2308,12 @@ function Show-AccountMenu {
             [PSCustomObject]@{ Key = "N"; Label = "add / sign in another Anthropic account" },
             [PSCustomObject]@{ Key = "D"; Label = "delete an Anthropic account" },
             [PSCustomObject]@{ Key = "U"; Label = "refresh usage now" },
-            [PSCustomObject]@{ Key = "H"; Label = "help" },
-            [PSCustomObject]@{ Key = "Q"; Label = "quit" }
+            [PSCustomObject]@{ Key = "H"; Label = "help" }
         )
+        if ($AllowBack) {
+            $commands += [PSCustomObject]@{ Key = "B"; Label = "back to open and recent projects" }
+        }
+        $commands += [PSCustomObject]@{ Key = "Q"; Label = "quit" }
 
         $result = Show-PagedMenu -Title "Claude accounts" -Items $items -Commands $commands `
             -EmptyText "No Claude accounts found." -StartPage $page
@@ -2071,29 +2321,7 @@ function Show-AccountMenu {
 
         if ($result.Kind -eq "Item") {
             $selected = $profiles[$result.Index]
-            if (-not $selected.SignedIn) {
-                # Opening VS Code now would hand the extension a config dir with no
-                # credentials in it, and Claude would open asking to log in.
-                Write-Host ""
-                Write-Host ("Account '{0}' is not signed in yet." -f $selected.Name) -ForegroundColor Yellow
-                if (Read-ConfirmKey -Question "Sign in to it now?" -DefaultYes $true) {
-                    [void](Invoke-ClaudeLogin -RunnerPath $RunnerPath -ConfigDir ([string]$selected.ConfigDir))
-                    $script:UsageRefreshTried.Remove([string]$selected.ConfigDir)
-                }
-                continue
-            }
-            if ($selected.Expired) {
-                # Signing in again writes fresh credentials into the same
-                # config dir, so the account keeps its settings and history;
-                # the known email steers the browser to the right account.
-                Write-Host ""
-                Write-ColoredText -Text ("The sign-in for '{0}' has expired." -f $selected.Name) -Color "Orange"
-                Write-Host ""
-                if (Read-ConfirmKey -Question "Sign in to it again now?" -DefaultYes $true) {
-                    [void](Invoke-ClaudeLogin -RunnerPath $RunnerPath -ConfigDir ([string]$selected.ConfigDir) `
-                            -Email ([string]$selected.Email))
-                    $script:UsageRefreshTried.Remove([string]$selected.ConfigDir)
-                }
+            if (-not (Confirm-ProfileSignedIn -Profile $selected -RunnerPath $RunnerPath)) {
                 continue
             }
             return $selected
@@ -2101,6 +2329,10 @@ function Show-AccountMenu {
 
         if ($result.Key -eq "Q") {
             return "__QUIT__"
+        }
+
+        if ($result.Key -eq "B" -and $AllowBack) {
+            return "__BACK__"
         }
 
         if ($result.Key -eq "N") {
@@ -2277,7 +2509,7 @@ function Open-AgentWorkspace {
     if (-not $SkipContinueCheck -and (Test-PreviousClaudeSession -ConfigDir ([string]$Profile.ConfigDir) -ProjectPath $FolderPath)) {
         Write-Host ""
         $subject = if ($AgentName) { "agent '$AgentName'" } else { "'$Project'" }
-        $continueSession = Read-ConfirmKey -Question ("A previous Claude session was found for {0}. Continue it?" -f $subject)
+        $continueSession = Read-ConfirmKey -Question ("A previous Claude session was found for {0}. Continue it?" -f $subject) -DefaultYes $true
     }
 
     $workspacePath = New-ClaudeWorkspace -WslHome $WslHome -ProjectName $Project -Profile $Profile `
@@ -2307,7 +2539,10 @@ function New-AgentMenuItem {
 
         [bool]$Selected = $false,
 
-        [bool]$ShowSelection = $false
+        [bool]$ShowSelection = $false,
+
+        # Added after the state when the agent is open now, e.g. "open: Default".
+        [string]$OpenText = ""
     )
 
     $text = [string]$Branch.Name
@@ -2324,9 +2559,14 @@ function New-AgentMenuItem {
         $color = "Yellow"
     }
 
+    $segments = @([PSCustomObject]@{ Text = ("{0}, {1}" -f $state, $commits); Color = $color })
+    if ($OpenText) {
+        $segments += [PSCustomObject]@{ Text = ("   {0}" -f $OpenText); Color = "Green" }
+    }
+
     return [PSCustomObject]@{
         Text     = $text
-        Segments = @([PSCustomObject]@{ Text = ("{0}, {1}" -f $state, $commits); Color = $color })
+        Segments = $segments
     }
 }
 
@@ -2519,10 +2759,17 @@ function Invoke-ProjectMenu {
             }
         }
 
+        $sessions = @(Get-OpenSessions -WslHome $WslHome -HelperPath $HelperPath)
+
         $actions += "plain"
+        $plainSegments = @([PSCustomObject]@{ Text = "no branch, no worktree"; Color = "DarkGray" })
+        $plainOpen = Get-OpenMarkText -Sessions $sessions -Folder $repoPath
+        if ($plainOpen) {
+            $plainSegments += [PSCustomObject]@{ Text = ("   {0}" -f $plainOpen); Color = "Green" }
+        }
         $items += [PSCustomObject]@{
             Text     = "Open the project itself"
-            Segments = @([PSCustomObject]@{ Text = "no branch, no worktree"; Color = "DarkGray" })
+            Segments = $plainSegments
         }
 
         $subtitle = "account {0}" -f $Profile.Name
@@ -2538,7 +2785,10 @@ function Invoke-ProjectMenu {
             [PSCustomObject]@{ Key = "Q"; Label = "quit" }
         )
 
-        $result = Show-PagedMenu -Title $Project -Subtitle $subtitle -Items $items -Commands $commands -StartPage $page
+        # Enter opens the project itself (continuing its last session by
+        # default) rather than creating an agent, the more common pick.
+        $result = Show-PagedMenu -Title $Project -Subtitle $subtitle -Items $items -Commands $commands -StartPage $page `
+            -DefaultIndex ([array]::IndexOf($actions, "plain"))
         $page = $result.Page
 
         if ($result.Kind -eq "Command") {
@@ -2595,7 +2845,8 @@ function Invoke-ProjectMenu {
         if ($action -eq "resume") {
             $resumeItems = @()
             foreach ($branch in $agentBranches) {
-                $resumeItems += (New-AgentMenuItem -Branch $branch)
+                $resumeItems += (New-AgentMenuItem -Branch $branch `
+                        -OpenText (Get-OpenMarkText -Sessions $sessions -Folder "$repoPath/.claude/worktrees/$($branch.Name)"))
             }
 
             $resumeCommands = @([PSCustomObject]@{ Key = "B"; Label = "back" })
@@ -2621,6 +2872,473 @@ function Invoke-ProjectMenu {
     }
 }
 
+function Get-VsCodeWindowTitles {
+    # The title of every open VS Code window. Get-Process knows one main
+    # window per process, and VS Code keeps all of its windows in one, so this
+    # asks Windows for each top-level window instead. That takes a few lines of
+    # C#, and compiling them costs over a second in Windows PowerShell, so the
+    # result is saved once under %LOCALAPPDATA%\Switchboard and loaded from
+    # there on later runs (under 0.15 s). Best effort: a failure here only
+    # leaves out the "VS Code" part of the open marks.
+    $codeIds = @(Get-Process -Name Code -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id })
+    if ($codeIds.Count -eq 0) {
+        return @()
+    }
+
+    $source = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class SwitchboardWindowTitles
+{
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLength(IntPtr window);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr window, StringBuilder text, int maxCount);
+
+    public static string[] ForProcesses(int[] processIds)
+    {
+        HashSet<uint> wanted = new HashSet<uint>();
+        foreach (int id in processIds)
+        {
+            wanted.Add((uint)id);
+        }
+
+        List<string> titles = new List<string>();
+        EnumWindows(delegate (IntPtr window, IntPtr parameter)
+        {
+            uint processId;
+            GetWindowThreadProcessId(window, out processId);
+            if (wanted.Contains(processId) && IsWindowVisible(window))
+            {
+                int length = GetWindowTextLength(window);
+                if (length > 0)
+                {
+                    StringBuilder text = new StringBuilder(length + 1);
+                    GetWindowText(window, text, text.Capacity);
+                    titles.Add(text.ToString());
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return titles.ToArray();
+    }
+}
+'@
+
+    try {
+        if (-not ('SwitchboardWindowTitles' -as [type])) {
+            $folder = Join-Path $env:LOCALAPPDATA "Switchboard"
+            # Raise the version in the name whenever the source above changes,
+            # so an older saved copy is not loaded instead.
+            $dll = Join-Path $folder "SwitchboardWindowTitles-v1.dll"
+            if (-not (Test-Path -LiteralPath $dll)) {
+                New-Item -ItemType Directory -Force -Path $folder | Out-Null
+                Add-Type -TypeDefinition $source -OutputAssembly $dll -OutputType Library
+            }
+            if (-not ('SwitchboardWindowTitles' -as [type])) {
+                Add-Type -Path $dll
+            }
+        }
+        return @([SwitchboardWindowTitles]::ForProcesses([int[]]$codeIds))
+    }
+    catch {
+        return @()
+    }
+}
+
+function Get-AccountNameForConfigDir {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [AllowEmptyString()]
+        [string]$ConfigDir
+    )
+
+    # Same naming as the "accounts" helper command: ~/.claude is "Default",
+    # every other account is its folder's name.
+    if (-not $ConfigDir -or $ConfigDir -eq "$WslHome/.claude") {
+        return "Default"
+    }
+    return (Get-WslLeafName -Path $ConfigDir)
+}
+
+function Get-SessionFolder {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome
+    )
+
+    # A Claude process can run in any subfolder. Inside the projects folder it
+    # counts for its project, or for its agent when it is in an agent worktree.
+    $base = "$WslHome/$ProjectsRoot"
+    if (-not $Path.StartsWith("$base/")) {
+        return $Path
+    }
+
+    $parts = $Path.Substring($base.Length + 1).Split('/')
+    if ($parts.Count -ge 4 -and $parts[1] -eq ".claude" -and $parts[2] -eq "worktrees") {
+        return ("{0}/{1}/.claude/worktrees/{2}" -f $base, $parts[0], $parts[3])
+    }
+    return ("{0}/{1}" -f $base, $parts[0])
+}
+
+function Get-OpenSessions {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$HelperPath
+    )
+
+    # Everything Switchboard opened, from the VS Code workspaces it writes, and
+    # what is open right now: VS Code windows on those workspaces and running
+    # Claude processes. Whether something is open is never saved anywhere, only
+    # worked out here on each call, so it can't go stale when VS Code is closed
+    # or crashes. One WSL call plus the window titles, about 0.15 s in all.
+    $lines = @()
+    try {
+        $lines = @(Invoke-WslNative { $null | & wsl.exe -d $Distro -- bash $HelperPath sessions $WslHome 2>$null })
+    }
+    catch {
+        $lines = @()
+    }
+    $titles = @(Get-VsCodeWindowTitles)
+    $base = "$WslHome/$ProjectsRoot"
+    $defaultConfigDir = "$WslHome/.claude"
+
+    $entries = New-Object System.Collections.ArrayList
+    foreach ($line in $lines) {
+        $parts = ([string]$line).Trim().Split('|')
+        if ($parts.Count -lt 6 -or $parts[0] -ne "W" -or $parts[1] -notmatch '^\d+$') {
+            continue
+        }
+
+        # VS Code titles a window on a workspace file "<file name> (Workspace)",
+        # after the active editor's name, e.g. "app.py - gj-buddy--claude-Default
+        # (Workspace) [WSL: Ubuntu] - Visual Studio Code". This goes by VS Code's
+        # default window.title; a custom one leaves only the Claude marks.
+        $name = $parts[2] -replace '\.code-workspace$', ''
+        $pattern = '(^|\s)' + [regex]::Escape($name) + ' \(Workspace\)'
+        $inVsCode = (@($titles | Where-Object { $_ -match $pattern }).Count -gt 0)
+
+        $folder = $parts[3]
+        $configDir = if ($parts[4]) { $parts[4] } else { $defaultConfigDir }
+        $agent = ""
+        $project = Get-WslLeafName -Path $folder
+        if ($folder -match '/([^/]+)/\.claude/worktrees/([^/]+)$') {
+            $project = $Matches[1]
+            $agent = $Matches[2]
+        }
+
+        [void]$entries.Add([PSCustomObject]@{
+                WorkspacePath = "$WslHome/.claude-launcher/workspaces/$($parts[2])"
+                Folder        = $folder
+                ConfigDir     = $configDir
+                Account       = Get-AccountNameForConfigDir -WslHome $WslHome -ConfigDir $configDir
+                Project       = $project
+                Agent         = $agent
+                IsBase        = ($folder -eq $base)
+                LastOpened    = [DateTimeOffset]::FromUnixTimeSeconds([long]$parts[1]).LocalDateTime
+                FolderExists  = ($parts[5] -eq "1")
+                InVsCode      = $inVsCode
+                ClaudeCount   = 0
+            })
+    }
+
+    foreach ($line in $lines) {
+        $parts = ([string]$line).Trim().Split('|')
+        if ($parts.Count -lt 4 -or $parts[0] -ne "C" -or -not $parts[2]) {
+            continue
+        }
+
+        $cwd = $parts[2]
+        $configDir = if ($parts[3]) { $parts[3] } else { $defaultConfigDir }
+        $folder = Get-SessionFolder -Path $cwd -WslHome $WslHome
+
+        # The entry for this folder and account; failing that the closest
+        # folder above it; failing that a new entry with no workspace, for a
+        # Claude started outside VS Code (C in Switchboard, or by hand).
+        $match = $null
+        foreach ($entry in $entries) {
+            if ($entry.ConfigDir -eq $configDir -and $entry.Folder -eq $folder) {
+                $match = $entry
+                break
+            }
+        }
+        if (-not $match) {
+            foreach ($entry in $entries) {
+                if ($entry.ConfigDir -eq $configDir -and $entry.WorkspacePath -and $cwd.StartsWith("$($entry.Folder)/")) {
+                    if (-not $match -or $entry.Folder.Length -gt $match.Folder.Length) {
+                        $match = $entry
+                    }
+                }
+            }
+        }
+        if (-not $match) {
+            $agent = ""
+            $project = Get-WslLeafName -Path $folder
+            if ($folder -match '/([^/]+)/\.claude/worktrees/([^/]+)$') {
+                $project = $Matches[1]
+                $agent = $Matches[2]
+            }
+            $match = [PSCustomObject]@{
+                WorkspacePath = ""
+                Folder        = $folder
+                ConfigDir     = $configDir
+                Account       = Get-AccountNameForConfigDir -WslHome $WslHome -ConfigDir $configDir
+                Project       = $project
+                Agent         = $agent
+                IsBase        = ($folder -eq $base)
+                LastOpened    = [datetime]::MinValue
+                FolderExists  = $true
+                InVsCode      = $false
+                ClaudeCount   = 0
+            }
+            [void]$entries.Add($match)
+        }
+        $match.ClaudeCount += 1
+    }
+
+    return @($entries)
+}
+
+function Test-SessionOpen {
+    param($Entry)
+    return ($Entry.InVsCode -or $Entry.ClaudeCount -gt 0)
+}
+
+# U+25CF, the "open" mark. Written as a code point because Windows PowerShell
+# reads a script without a byte-order mark as ANSI, not UTF-8.
+$script:OpenMark = [string][char]0x25CF
+
+function Get-OpenMarkText {
+    param(
+        [array]$Sessions = @(),
+
+        [Parameter(Mandatory = $true)]
+        [string]$Folder,
+
+        # Also counts the agents below the folder, for a whole project.
+        [switch]$IncludeAgents
+    )
+
+    $here = @($Sessions | Where-Object {
+            (Test-SessionOpen -Entry $_) -and
+            ($_.Folder -eq $Folder -or ($IncludeAgents -and $_.Folder.StartsWith("$Folder/")))
+        })
+    if ($here.Count -eq 0) {
+        return ""
+    }
+
+    $accounts = @($here | ForEach-Object { [string]$_.Account } | Sort-Object -Unique)
+    $text = "{0} open: {1}" -f $script:OpenMark, ($accounts -join ", ")
+    $agents = @($here | Where-Object { $_.Agent } | ForEach-Object { [string]$_.Agent } | Sort-Object -Unique)
+    if ($IncludeAgents -and $agents.Count -gt 0) {
+        $text += if ($agents.Count -eq 1) { " - 1 agent" } else { " - {0} agents" -f $agents.Count }
+    }
+    return $text
+}
+
+function Format-LastOpened {
+    param([datetime]$When)
+
+    $today = (Get-Date).Date
+    if ($When.Date -eq $today) {
+        return ("today {0:HH:mm}" -f $When)
+    }
+    if ($When.Date -eq $today.AddDays(-1)) {
+        return ("yesterday {0:HH:mm}" -f $When)
+    }
+    return $When.ToString("d MMM HH:mm", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Confirm-ProfileSignedIn {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Profile,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RunnerPath
+    )
+
+    # True when the account can be used now. Otherwise offers to sign in and
+    # returns false, so the caller reads the accounts again before going on.
+    if (-not $Profile.SignedIn) {
+        # Opening VS Code now would hand the extension a config dir with no
+        # credentials in it, and Claude would open asking to log in.
+        Write-Host ""
+        Write-Host ("Account '{0}' is not signed in yet." -f $Profile.Name) -ForegroundColor Yellow
+        if (Read-ConfirmKey -Question "Sign in to it now?" -DefaultYes $true) {
+            [void](Invoke-ClaudeLogin -RunnerPath $RunnerPath -ConfigDir ([string]$Profile.ConfigDir))
+            $script:UsageRefreshTried.Remove([string]$Profile.ConfigDir)
+        }
+        return $false
+    }
+    if ($Profile.Expired) {
+        # Signing in again writes fresh credentials into the same config dir,
+        # so the account keeps its settings and history; the known email
+        # steers the browser to the right account.
+        Write-Host ""
+        Write-ColoredText -Text ("The sign-in for '{0}' has expired." -f $Profile.Name) -Color "Orange"
+        Write-Host ""
+        if (Read-ConfirmKey -Question "Sign in to it again now?" -DefaultYes $true) {
+            [void](Invoke-ClaudeLogin -RunnerPath $RunnerPath -ConfigDir ([string]$Profile.ConfigDir) `
+                    -Email ([string]$Profile.Email))
+            $script:UsageRefreshTried.Remove([string]$Profile.ConfigDir)
+        }
+        return $false
+    }
+    return $true
+}
+
+function Open-SessionAgain {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Entry,
+
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RunnerPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$HelperPath
+    )
+
+    $profile = @(Get-ClaudeProfiles -HelperPath $HelperPath -WslHome $WslHome |
+            Where-Object { [string]$_.ConfigDir -eq $Entry.ConfigDir }) | Select-Object -First 1
+    if (-not $profile) {
+        Write-Host ""
+        Write-Host ("Account '{0}' is no longer in Switchboard, so this can't be opened with it." -f $Entry.Account) -ForegroundColor Yellow
+        Wait-AnyKey -Message "Press any key to return to the menu"
+        return
+    }
+    if (-not (Confirm-ProfileSignedIn -Profile $profile -RunnerPath $RunnerPath)) {
+        return
+    }
+
+    # Already in a VS Code window: VS Code brings that window to the front
+    # rather than opening a second one, so there is nothing to set up or ask.
+    if ($Entry.InVsCode -and $Entry.WorkspacePath) {
+        Write-Host ""
+        Write-Host ("Switching to the open VS Code window for '{0}'..." -f $Entry.Project) -ForegroundColor Green
+        if (Open-ClaudeWorkspace -RunnerPath $RunnerPath -WorkspacePath $Entry.WorkspacePath -ConfigDir ([string]$profile.ConfigDir)) {
+            exit 0
+        }
+        Write-Host "VS Code could not be reached from WSL." -ForegroundColor Red
+        Wait-AnyKey -Message "Press any key to return to the menu"
+        return
+    }
+
+    # The same steps as picking the account and then the project by hand.
+    Set-ClaudeOnboarded -HelperPath $HelperPath -RunnerPath $RunnerPath -ConfigDir ([string]$profile.ConfigDir)
+    Sync-SharedClaudeConfig -WslHome $WslHome -ConfigDir ([string]$profile.ConfigDir)
+    Open-AgentWorkspace -WslHome $WslHome -RunnerPath $RunnerPath -Project $Entry.Project `
+        -FolderPath $Entry.Folder -AgentName $Entry.Agent -Profile $profile
+}
+
+function Show-HomeMenu {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RunnerPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$HelperPath
+    )
+
+    # The start screen: what is open now, then up to five projects opened
+    # before, each one key away from opening again with the same account.
+    # "__EMPTY__" when there is neither, and the accounts screen comes first
+    # as it always did.
+    $page = 0
+    while ($true) {
+        $sessions = @(Get-OpenSessions -WslHome $WslHome -HelperPath $HelperPath)
+        $open = @($sessions | Where-Object { Test-SessionOpen -Entry $_ } | Sort-Object -Property LastOpened -Descending)
+        $recent = @($sessions |
+                Where-Object { $_.WorkspacePath -and $_.FolderExists -and -not (Test-SessionOpen -Entry $_) } |
+                Sort-Object -Property LastOpened -Descending | Select-Object -First 5)
+        $entries = @($open) + @($recent)
+        if ($entries.Count -eq 0) {
+            return "__EMPTY__"
+        }
+
+        $items = @()
+        foreach ($entry in $entries) {
+            $label = [string]$entry.Project
+            if ($entry.IsBase) {
+                $label = "{0} (base folder)" -f $entry.Project
+            }
+            elseif ($entry.Agent) {
+                $label = "{0} / agent {1}" -f $entry.Project, $entry.Agent
+            }
+
+            if (Test-SessionOpen -Entry $entry) {
+                $where = @()
+                if ($entry.InVsCode) { $where += "VS Code" }
+                if ($entry.ClaudeCount -eq 1) { $where += "Claude running" }
+                elseif ($entry.ClaudeCount -gt 1) { $where += ("{0} Claude sessions" -f $entry.ClaudeCount) }
+                $status = [PSCustomObject]@{ Text = ("{0} open: {1}" -f $script:OpenMark, ($where -join " + ")); Color = "Green" }
+            }
+            else {
+                $status = [PSCustomObject]@{ Text = ("opened {0}" -f (Format-LastOpened -When $entry.LastOpened)); Color = "DarkGray" }
+            }
+
+            $items += [PSCustomObject]@{
+                Text     = $label
+                Segments = @(
+                    [PSCustomObject]@{ Text = ("{0}   " -f $entry.Account); Color = "Cyan" },
+                    $status
+                )
+            }
+        }
+
+        $commands = @(
+            [PSCustomObject]@{ Key = "A"; Label = "accounts and all projects" },
+            [PSCustomObject]@{ Key = "R"; Label = "refresh" },
+            [PSCustomObject]@{ Key = "H"; Label = "help" },
+            [PSCustomObject]@{ Key = "Q"; Label = "quit" }
+        )
+
+        $result = Show-PagedMenu -Title "Switchboard" `
+            -Subtitle "open now and recently opened - pick one to open it again with the same account" `
+            -Items $items -Commands $commands -StartPage $page -EnterCommand "A"
+        $page = $result.Page
+
+        if ($result.Kind -eq "Command") {
+            if ($result.Key -eq "Q") { return "__QUIT__" }
+            if ($result.Key -eq "A") { return "__ACCOUNTS__" }
+            if ($result.Key -eq "H") { Show-Help }
+            continue
+        }
+
+        Open-SessionAgain -Entry $entries[$result.Index] -WslHome $WslHome -RunnerPath $RunnerPath -HelperPath $HelperPath
+    }
+}
+
 function Show-ProjectMenu {
     param(
         [Parameter(Mandatory = $true)]
@@ -2640,16 +3358,23 @@ function Show-ProjectMenu {
 
     while ($true) {
         $projects = @(Get-Projects -WslHome $WslHome)
+        $sessions = @(Get-OpenSessions -WslHome $WslHome -HelperPath $HelperPath)
 
         $items = @()
         foreach ($project in $projects) {
-            $items += [PSCustomObject]@{ Text = [string]$project }
+            $item = [PSCustomObject]@{ Text = [string]$project; Segments = @() }
+            $openText = Get-OpenMarkText -Sessions $sessions -Folder "$WslHome/$ProjectsRoot/$project" -IncludeAgents
+            if ($openText) {
+                $item.Segments = @([PSCustomObject]@{ Text = $openText; Color = "Green" })
+            }
+            $items += $item
         }
 
         $commands = @(
             [PSCustomObject]@{ Key = "N"; Label = "new project (git repository, ready for agents)" },
             [PSCustomObject]@{ Key = "O"; Label = "open base folder in VS Code, no project" },
-            [PSCustomObject]@{ Key = "C"; Label = "open Claude Code console in base folder" },
+            [PSCustomObject]@{ Key = "C"; Label = ("open Claude Code in WSL ({0}), in base folder" -f $Distro) },
+            [PSCustomObject]@{ Key = "P"; Label = "open Claude Code in PowerShell (Windows), in your Windows home folder" },
             [PSCustomObject]@{ Key = "R"; Label = "refresh" },
             [PSCustomObject]@{ Key = "H"; Label = "help" },
             [PSCustomObject]@{ Key = "B"; Label = "back to accounts" },
@@ -2698,6 +3423,11 @@ function Show-ProjectMenu {
                 Wait-AnyKey -Message "Press any key to return to the menu"
                 continue
             }
+            if ($result.Key -eq "P") {
+                [void](Invoke-ClaudeWindowsSession -ConfigDir ([string]$Profile.ConfigDir))
+                Wait-AnyKey -Message "Press any key to return to the menu"
+                continue
+            }
             continue
         }
 
@@ -2720,28 +3450,56 @@ try {
     Write-Host "Switchboard" -ForegroundColor Cyan
     Write-Host "-----------"
     Repair-ClaudeConfigDirOverride -WslHome $wslHome -HelperPath $helperPath
-    Write-Host ""
-    $loadUsageInfo = Read-ConfirmKey -Question "Load Anthropic account usage/tier info?" -DefaultYes $true
-    if (-not $loadUsageInfo) {
-        Write-Host "Skipping the usage/tier refresh - accounts will load faster (press U in that menu to fetch it on demand)." -ForegroundColor DarkGray
-    }
 
-    # Account first, then project, then agent: which Anthropic account you are
-    # working as is the thing that decides everything below it.
+    # Asked once, the first time the accounts screen is reached: reopening
+    # something from the start screen needs no usage figures.
+    $loadUsageInfo = $null
+
     while ($true) {
-        $profile = Show-AccountMenu -WslHome $wslHome -RunnerPath $runnerPath -HelperPath $helperPath -LoadUsageInfo $loadUsageInfo
-        if ($profile -is [string] -and $profile -eq "__QUIT__") {
+        # Open and recent projects first, one key from opening again with the
+        # same account. Skipped when there is nothing open and no history.
+        $homeResult = Show-HomeMenu -WslHome $wslHome -RunnerPath $runnerPath -HelperPath $helperPath
+        if ($homeResult -is [string] -and $homeResult -eq "__QUIT__") {
             exit 0
         }
+        $hadHome = -not ($homeResult -is [string] -and $homeResult -eq "__EMPTY__")
 
-        # Done here rather than at each launch site so the console session, the
-        # VS Code workspace, the agent bootstrap and the merge session all get
-        # the same already-onboarded config dir.
-        Set-ClaudeOnboarded -HelperPath $helperPath -RunnerPath $runnerPath -ConfigDir ([string]$profile.ConfigDir)
+        if ($null -eq $loadUsageInfo) {
+            if ($hadHome) {
+                Clear-HostSafe
+                Write-Host "Switchboard" -ForegroundColor Cyan
+                Write-Host "-----------"
+            }
+            Write-Host ""
+            $loadUsageInfo = Read-ConfirmKey -Question "Load Anthropic account usage/tier info?" -DefaultYes $true
+            if (-not $loadUsageInfo) {
+                Write-Host "Skipping the usage/tier refresh - accounts will load faster (press U in that menu to fetch it on demand)." -ForegroundColor DarkGray
+            }
+        }
 
-        $projectResult = Show-ProjectMenu -WslHome $wslHome -RunnerPath $runnerPath -HelperPath $helperPath -Profile $profile
-        if ($projectResult -is [string] -and $projectResult -eq "__QUIT__") {
-            exit 0
+        # Account first, then project, then agent: which Anthropic account you
+        # are working as is the thing that decides everything below it.
+        while ($true) {
+            $profile = Show-AccountMenu -WslHome $wslHome -RunnerPath $runnerPath -HelperPath $helperPath `
+                -LoadUsageInfo $loadUsageInfo -AllowBack $hadHome
+            if ($profile -is [string] -and $profile -eq "__QUIT__") {
+                exit 0
+            }
+            if ($profile -is [string] -and $profile -eq "__BACK__") {
+                break
+            }
+
+            # Done here rather than at each launch site so the console session,
+            # the VS Code workspace, the agent bootstrap and the merge session
+            # all get the same already-onboarded, already-synced config dir.
+            # Reopening from the start screen does the same in Open-SessionAgain.
+            Set-ClaudeOnboarded -HelperPath $helperPath -RunnerPath $runnerPath -ConfigDir ([string]$profile.ConfigDir)
+            Sync-SharedClaudeConfig -WslHome $wslHome -ConfigDir ([string]$profile.ConfigDir)
+
+            $projectResult = Show-ProjectMenu -WslHome $wslHome -RunnerPath $runnerPath -HelperPath $helperPath -Profile $profile
+            if ($projectResult -is [string] -and $projectResult -eq "__QUIT__") {
+                exit 0
+            }
         }
     }
 }

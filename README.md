@@ -57,6 +57,19 @@ And a Claude account to sign in with.
    *not signed in* — select it and finish the login in your browser. Press `H` on the
    accounts or projects screen for a short guide.
 
+## Start screen: open and recent projects
+
+When something is open, or was opened before, Switchboard starts on a list of it:
+first what is open now (in green, with the account using it), then the last five
+projects opened. A digit opens one again the same way, with the same account; one that
+is already open in VS Code just comes to the front. Enter or `A` goes on to the accounts, and
+`B` there comes back. The Projects screen and each project's menu mark what is open too.
+
+Nothing new is saved for this. The history is the VS Code workspace files Switchboard
+already writes to `~/.claude-launcher/workspaces/` on every open. "Open" is worked out
+each time from the VS Code window titles and the Claude processes running in WSL. Marks
+for VS Code windows need VS Code's default `window.title` setting.
+
 ## Projects and agents
 
 Every folder directly inside your projects folder is a project. To start a new one, press
