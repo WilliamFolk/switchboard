@@ -3,14 +3,18 @@ $ErrorActionPreference = "Stop"
 # One-time setup for Switchboard on a new PC. It checks the tools Switchboard
 # requires, asks for this PC's WSL distribution and projects folder, saves
 # both to switchboard.local.json (git-ignored, read by Switchboard.ps1 at
-# start), and recreates the shortcut, whose paths are absolute and so break
-# as soon as this folder moves. Nothing is touched until the summary at the
-# end is confirmed.
+# start), can import the shared Claude setup (~/.claude-shared) brought from
+# another PC, and recreates the shortcut, whose paths are absolute and so
+# break as soon as this folder moves. Nothing is touched until the summary at
+# the end is confirmed.
 
 $SwitchboardPath = Join-Path $PSScriptRoot "Switchboard.ps1"
 $LauncherPath = Join-Path $PSScriptRoot "Switchboard.bat"
 $LocalSettingsPath = Join-Path $PSScriptRoot "switchboard.local.json"
 $IconPath = Join-Path $PSScriptRoot "icon\switchboard-3_cropped.ico"
+# Knows the shared setup's format; Setup asks it rather than reading the
+# folder itself.
+$SharedSyncPath = Join-Path $PSScriptRoot "shared\sync-profile.sh"
 
 # Plain names only, which also keeps each value safe to write into JSON
 # without escaping. The projects folder additionally stays free of spaces:
@@ -438,6 +442,88 @@ function Read-ProjectsRoot {
     }
 }
 
+function ConvertTo-WslPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Distro,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    # wslpath knows every form a Windows path comes in, drive letters and
+    # \\wsl.localhost\ shares alike. Returns "" when it cannot convert one.
+    $result = Invoke-Wsl -Arguments @("-d", $Distro, "--exec", "wslpath", "-a", "-u", $Path)
+    if ($result.ExitCode -ne 0 -or $result.Lines.Count -eq 0) {
+        return ""
+    }
+    return $result.Lines[0]
+}
+
+function Resolve-WslFolder {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Distro,
+
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Text
+    )
+
+    # Takes a folder the way people paste it - a Windows path, in quotes as
+    # Explorer's "Copy as path" gives it or not, or a path inside WSL, ~/
+    # included - and returns it as WSL sees it, or "" when there is no such
+    # folder.
+    $value = $Text.Trim().Trim('"')
+    if ($value -eq '~' -or $value.StartsWith('~/')) {
+        $value = $WslHome + $value.Substring(1)
+    }
+    if (-not $value.StartsWith('/')) {
+        if (-not (Test-Path -LiteralPath $value -PathType Container)) {
+            return ""
+        }
+        $value = ConvertTo-WslPath -Distro $Distro -Path (Resolve-Path -LiteralPath $value).ProviderPath
+    }
+    if ($value -and (Test-WslDirectory -Distro $Distro -Path $value)) {
+        return $value
+    }
+    return ""
+}
+
+function Invoke-SharedSetupScript {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Distro,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ScriptPath,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments
+    )
+
+    # Runs the repository's sync-profile.sh, which owns the shared setup's
+    # format, with --check or --import. Both print for a person, problems
+    # included, on stdout.
+    return Invoke-Wsl -Arguments (@("-d", $Distro, "--exec", "bash", $ScriptPath) + $Arguments)
+}
+
+function Write-SharedSetupReport {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Result
+    )
+
+    # --check starts with what the folder holds; every other line is
+    # something that will not work until it is dealt with.
+    foreach ($line in $Result.Lines) {
+        $color = if ($Result.ExitCode -eq 0 -and $line -match '^(MCP servers|Settings env): ') { "DarkGray" } else { "Yellow" }
+        Write-Host ("  {0}" -f $line) -ForegroundColor $color
+    }
+}
+
 function Format-Change {
     param(
         [string]$Old,
@@ -511,7 +597,7 @@ try {
 
     # --- Step 1: distribution ------------------------------------------------
 
-    Write-Host "Step 1 of 3 - WSL distribution" -ForegroundColor Cyan
+    Write-Host "Step 1 of 4 - WSL distribution" -ForegroundColor Cyan
     Write-Host "Checking installed distributions (stopped ones start for a moment)..." -ForegroundColor DarkGray
 
     $installed = @(Get-WslDistributions)
@@ -591,7 +677,7 @@ try {
     # --- Step 2: projects folder ---------------------------------------------
 
     Write-Host ""
-    Write-Host "Step 2 of 3 - Projects folder" -ForegroundColor Cyan
+    Write-Host "Step 2 of 4 - Projects folder" -ForegroundColor Cyan
     Write-Host "Switchboard lists every folder directly inside this one as a project."
     Write-Host ("Give it as a path inside your WSL home ({0}), e.g. projects or projects/work" -f $wslHome)
     Write-Host ""
@@ -609,10 +695,59 @@ try {
         $createRoot = Read-YesNo -Question "Create it when applying?" -DefaultYes $true
     }
 
-    # --- Step 3: shortcut ----------------------------------------------------
+    # --- Step 3: shared setup ------------------------------------------------
+
+    # The servers, settings env and helper scripts every Claude account gets
+    # (see shared/sync-profile.sh). They are the user's own, so they are not
+    # in the repository and come from the other PC as a copied folder.
+    Write-Host ""
+    Write-Host "Step 3 of 4 - Shared Claude setup (optional)" -ForegroundColor Cyan
+    $sharedSetup = "none"
+    $importFrom = ""
+    $syncScript = ""
+    if (Test-Path -LiteralPath $SharedSyncPath) {
+        $syncScript = ConvertTo-WslPath -Distro $distro -Path $SharedSyncPath
+    }
+    if (-not $syncScript) {
+        Write-Host ("Skipped: {0} is missing or {1} cannot reach it." -f $SharedSyncPath, $distro) -ForegroundColor Yellow
+    }
+    elseif (Test-WslDirectory -Distro $distro -Path "$wslHome/.claude-shared") {
+        $sharedSetup = "present"
+        Write-Host "Found ~/.claude-shared. Switchboard applies it to each account as you open it." -ForegroundColor Green
+        Write-SharedSetupReport -Result (Invoke-SharedSetupScript -Distro $distro -ScriptPath $syncScript -Arguments @("--check"))
+    }
+    else {
+        Write-Host "Switchboard can give every Claude account the same MCP servers, settings env"
+        Write-Host "and helper scripts from one folder, ~/.claude-shared. To bring yours from"
+        Write-Host "another PC, copy that folder from there and give the copy's path - a Windows"
+        Write-Host "one such as D:\claude-shared, or one inside WSL."
+        Write-Host ""
+        while ($true) {
+            $answer = Read-Answer -Prompt "Folder to import (Enter = skip)"
+            if (-not $answer) {
+                break
+            }
+            $source = Resolve-WslFolder -Distro $distro -WslHome $wslHome -Text $answer
+            if (-not $source) {
+                Write-Host "No such folder." -ForegroundColor Yellow
+                continue
+            }
+            $check = Invoke-SharedSetupScript -Distro $distro -ScriptPath $syncScript -Arguments @("--check", $source)
+            Write-SharedSetupReport -Result $check
+            if ($check.ExitCode -ne 0) {
+                Write-Host "That folder cannot be imported as it is." -ForegroundColor Yellow
+                continue
+            }
+            $sharedSetup = "import"
+            $importFrom = $source
+            break
+        }
+    }
+
+    # --- Step 4: shortcut ----------------------------------------------------
 
     Write-Host ""
-    Write-Host "Step 3 of 3 - Shortcut" -ForegroundColor Cyan
+    Write-Host "Step 4 of 4 - Shortcut" -ForegroundColor Cyan
     Write-Host "Switchboard.lnk in this folder is recreated so it points here."
     $shortcuts = @(Join-Path $PSScriptRoot "Switchboard.lnk")
     if (Read-YesNo -Question "Also put a Switchboard shortcut on your Desktop?" -DefaultYes $true) {
@@ -636,6 +771,11 @@ try {
         Write-Host "                   (will be created)"
     }
     Write-Host ("  Saved to         {0}" -f $LocalSettingsPath)
+    switch ($sharedSetup) {
+        "import"  { Write-Host ("  Shared setup     ~/.claude-shared   (copied from {0})" -f $importFrom) }
+        "present" { Write-Host "  Shared setup     ~/.claude-shared   (unchanged)" }
+        default   { Write-Host "  Shared setup     none" }
+    }
     for ($i = 0; $i -lt $shortcuts.Count; $i++) {
         $label = if ($i -eq 0) { "  Shortcut         " } else { "                   " }
         Write-Host ("{0}{1}" -f $label, $shortcuts[$i])
@@ -666,6 +806,21 @@ try {
     }
     else {
         Write-Host ("{0} already had these settings" -f $LocalSettingsPath) -ForegroundColor Green
+    }
+
+    # A failed import leaves nothing behind (the script removes its partial
+    # copy) and is no reason to stop before the shortcuts.
+    if ($importFrom) {
+        $imported = Invoke-SharedSetupScript -Distro $distro -ScriptPath $syncScript -Arguments @("--import", $importFrom)
+        if ($imported.ExitCode -eq 0) {
+            Write-Host "Imported the shared setup to ~/.claude-shared" -ForegroundColor Green
+        }
+        else {
+            foreach ($line in $imported.Lines) {
+                Write-Host ("  {0}" -f $line) -ForegroundColor Yellow
+            }
+            Write-Host "The shared setup was not imported - everything else goes ahead." -ForegroundColor Yellow
+        }
     }
 
     foreach ($shortcut in $shortcuts) {

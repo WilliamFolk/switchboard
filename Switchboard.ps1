@@ -18,6 +18,10 @@ $ProjectsRoot = "projects"
 # signed-out or otherwise failing account is not retried on every redraw.
 $script:UsageRefreshTried = @{}
 
+# WSL path of the installed shared-setup sync script; "" when there is none.
+# Set once at start by Install-WslSharedSync.
+$script:SharedSyncPath = ""
+
 function Import-LocalSettings {
     # The per-PC values live in a separate, git-ignored file so this script
     # stays identical to the repository on every PC and "git pull" never runs
@@ -673,6 +677,30 @@ function Test-WslFileText {
     }
 }
 
+function Install-WslScript {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Text
+    )
+
+    # Puts one of the scripts Switchboard keeps in WSL in place, executable and
+    # private. True when it had to be written; false when it was already
+    # current, which is nearly every start.
+    if (Test-WslFileText -Path $Path -Text $Text) {
+        return $false
+    }
+
+    Copy-TextToWslFile -Text $Text -DestinationPath $Path
+    $null | & wsl.exe -d $Distro -- chmod 700 -- $Path
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not make '$Path' executable."
+    }
+    return $true
+}
+
 function Install-WslShellRunner {
     param(
         [Parameter(Mandatory = $true)]
@@ -702,16 +730,7 @@ fi
 exec bash -ic 'if [ -n "${SWITCHBOARD_CONFIG_DIR:-}" ]; then export CLAUDE_CONFIG_DIR="$SWITCHBOARD_CONFIG_DIR"; fi; exec "$@"' bash "$@"
 '@
 
-    if (Test-WslFileText -Path $runnerPath -Text $runner) {
-        return $runnerPath
-    }
-
-    Copy-TextToWslFile -Text $runner -DestinationPath $runnerPath
-    $null | & wsl.exe -d $Distro -- chmod 700 -- $runnerPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not make '$runnerPath' executable."
-    }
-
+    [void](Install-WslScript -Path $runnerPath -Text $runner)
     return $runnerPath
 }
 
@@ -734,9 +753,20 @@ function Install-WslLauncherHelper {
 set -euo pipefail
 
 usage() {
-    echo "Usage: launcher-helper.sh <accounts|mark-onboarded|delete-profile|ensure-gitignore|new-project|list|cleanup|config-dir-override|keep-account|sessions> ..." >&2
+    echo "Usage: launcher-helper.sh <accounts|mark-onboarded|delete-profile|ensure-gitignore|new-project|list|cleanup|config-dir-override|keep-account|sessions|windows-view> ..." >&2
     exit 2
 }
+
+# One value as a POSIX shell word, for the scripts windows-view writes.
+sh_quote() {
+    printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+# The jq filter that turns an "env" object into one export line per variable,
+# skipping names a shell could not export.
+env_exports='(.env // {}) | to_entries[]
+    | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$"))
+    | "export \(.key)=\(.value | tostring | @sh)"'
 
 # First line of the block keep-account appends to ~/.bashrc; its presence
 # means the CLAUDE_CONFIG_DIR override is already taken care of.
@@ -1113,6 +1143,9 @@ BLOCK
         #   C|<pid>|<working dir>|<CLAUDE_CONFIG_DIR, empty for ~/.claude>
         #     one row per running Claude Code process of this user: the VS Code
         #     extension's own binary and the CLI alike.
+        #   V|<CLAUDE_CONFIG_DIR>|<folder>
+        #     one row per folder open in a VS Code window, whatever its title,
+        #     language or edition says (see below).
         home="${1:-}"
         [ -n "$home" ] || usage
         ws="$home/.claude-launcher/workspaces"
@@ -1159,6 +1192,168 @@ BLOCK
             } 2>/dev/null || true
             printf 'C|%s|%s|%s\n' "${proc#/proc/}" "${cwd//|/ }" "${cfg//|/ }"
         done
+
+        # Open VS Code windows, as the Claude Code extension in each one tells
+        # its CLI: it serves on a local port and writes
+        # <CLAUDE_CONFIG_DIR>/ide/<port>.lock naming the window's folders, in
+        # the account folder the workspace gives it. A lock nobody listens on
+        # is left over from a window that crashed or a WSL that was shut down.
+        listening=" "
+        for table in /proc/net/tcp /proc/net/tcp6; do
+            [ -r "$table" ] || continue
+            {
+                read -r _
+                while read -r _ address _ state _; do
+                    # 0A is LISTEN; the port is the hex after the colon.
+                    if [ "$state" = "0A" ]; then
+                        listening+="$((16#${address##*:})) "
+                    fi
+                done
+            } < "$table"
+        done
+        shopt -s nullglob
+        locks=("$home"/.claude/ide/*.lock "$home"/.claude-profiles/*/ide/*.lock)
+        shopt -u nullglob
+        for lock in "${locks[@]}"; do
+            port="${lock##*/}"
+            port="${port%.lock}"
+            case "$listening" in *" $port "*) ;; *) continue ;; esac
+            cfg="${lock%/ide/*}"
+            while IFS= read -r folder; do
+                [ -n "$folder" ] || continue
+                printf 'V|%s|%s\n' "${cfg//|/ }" "${folder//|/ }"
+            done < <(jq -r 'select(.runningInWindows != true) | .workspaceFolders[]?' "$lock" 2>/dev/null || true)
+        done
+        ;;
+
+    windows-view)
+        # P in Switchboard runs the Windows build of Claude Code on a WSL
+        # account: CLAUDE_CONFIG_DIR points at the account's folder through
+        # \\wsl.localhost, so sign-in, settings and history are the same. Some
+        # of that folder is written for Linux, though, and this writes what the
+        # Windows session uses in its place into a folder of its own, from
+        # scratch each time. Nothing in the account changes.
+        #   bridge/<server>.sh, bridge/<server>.headers.sh
+        #     every user-scope MCP server that needs Linux - a stdio server, or
+        #     one with a headersHelper - run in WSL just as a WSL session runs
+        #     it, and bridge/env.sh, the environment such a session gives it:
+        #     its PATH, CLAUDE_CONFIG_DIR and the account's settings env.
+        #   mcp.json
+        #     for --mcp-config: those servers under their own names, started
+        #     through wsl.exe. A server passed that way wins over the account's
+        #     own of the same name; every other server is left alone.
+        #   skills/.claude/skills/<skill>
+        #     for --add-dir: copies of the account's symlinked skills, as
+        #     Windows cannot follow a symlink inside WSL, relative or absolute.
+        # And prints, for the launcher:
+        #   M|<server>   runs in WSL
+        #   S|<skill>    copied from its link
+        #   E|<name>|<value>  a settings env variable whose value is a Linux path
+        #   N|<setting>  a setting that runs a command, left as it is
+        cfg="${1:-}"
+        view="${2:-}"
+        distro="${3:-}"
+        [ -n "$cfg" ] && [ -n "$view" ] && [ -n "$distro" ] || usage
+        case "$view" in
+            "$HOME"/.claude-launcher/windows/?*) ;;
+            *)
+                echo "Refusing to write the Windows view to '$view'." >&2
+                exit 3
+                ;;
+        esac
+        # It goes unquoted into the commands cmd.exe runs (see below).
+        case "$distro" in
+            *[!A-Za-z0-9._-]*)
+                echo "Distribution name '$distro' is not plain enough to pass to wsl.exe." >&2
+                exit 3
+                ;;
+        esac
+        if ! command -v jq >/dev/null 2>&1; then
+            echo "jq is not installed in WSL." >&2
+            exit 5
+        fi
+
+        servers="$(jq -c '.mcpServers // {}' "$cfg/.claude.json" 2>/dev/null)" || servers=""
+        [ -n "$servers" ] || servers='{}'
+        account_settings="$(jq -c '.' "$cfg/settings.json" 2>/dev/null)" || account_settings=""
+        [ -n "$account_settings" ] || account_settings='{}'
+
+        rm -rf -- "$view"
+        mkdir -p -- "$view/bridge" "$view/skills/.claude/skills"
+        chmod 700 -- "$view"
+
+        # The PATH a WSL session has: Switchboard starts Claude through an
+        # interactive shell, so what ~/.bashrc adds (nvm, ~/.local/bin, ...)
+        # counts. Read between markers, since startup files may print. setsid
+        # leaves that shell without a terminal: in a background process group
+        # of one, as under timeout, an interactive shell is stopped the moment
+        # it touches it, and nothing would end it.
+        session_path="$(timeout 10 setsid bash -ic 'printf "\n@@SWITCHBOARD_PATH@@%s\n" "$PATH"' </dev/null 2>/dev/null \
+            | sed -n 's/^@@SWITCHBOARD_PATH@@//p' | tail -n 1)" || session_path=""
+        [ -n "$session_path" ] || session_path="$PATH"
+
+        env_file="$view/bridge/env.sh"
+        {
+            echo "# What a WSL session of this account gives the MCP servers and helpers it starts."
+            printf 'export PATH=%s\n' "$(sh_quote "$session_path")"
+            printf 'export CLAUDE_CONFIG_DIR=%s\n' "$(sh_quote "$cfg")"
+            jq -r "$env_exports" <<<"$account_settings"
+        } > "$env_file"
+
+        entries="$view/mcp.entries"
+        : > "$entries"
+        while IFS= read -r name; do
+            server="$(jq -c --arg n "$name" '.[$n]' <<<"$servers")"
+            file="${name//[^A-Za-z0-9._-]/_}"
+            if [ "$(jq -r '.type // "stdio"' <<<"$server")" = "stdio" ]; then
+                [ -n "$(jq -r '.command // empty' <<<"$server")" ] || continue
+                script="$view/bridge/$file.sh"
+                {
+                    echo "#!/bin/sh"
+                    printf '. %s\n' "$(sh_quote "$env_file")"
+                    jq -r "$env_exports" <<<"$server"
+                    jq -r '"exec " + ([.command] + (.args // []) | map(tostring | @sh) | join(" "))' <<<"$server"
+                } > "$script"
+                jq -c -n --arg n "$name" --arg d "$distro" --arg s "$script" \
+                    '{key: $n, value: {type: "stdio", command: "wsl.exe", args: ["-d", $d, "--exec", "/bin/sh", $s]}}' >> "$entries"
+            else
+                script="$view/bridge/$file.headers.sh"
+                {
+                    echo "#!/bin/sh"
+                    printf '. %s\n' "$(sh_quote "$env_file")"
+                    printf 'export CLAUDE_CODE_MCP_SERVER_NAME=%s\n' "$(sh_quote "$name")"
+                    printf 'export CLAUDE_CODE_MCP_SERVER_URL=%s\n' "$(sh_quote "$(jq -r '.url // ""' <<<"$server")")"
+                    printf 'exec /bin/sh -c %s\n' "$(sh_quote "$(jq -r '.headersHelper' <<<"$server")")"
+                } > "$script"
+                # Windows Claude runs a headersHelper through cmd.exe. wsl.exe
+                # takes the script path in quotes but not the distribution
+                # name, which Setup-Switchboard keeps to plain characters.
+                jq -c -n --arg n "$name" --argjson v "$server" \
+                    --arg h "wsl.exe -d $distro --exec /bin/sh \"$script\"" \
+                    '{key: $n, value: ($v | .headersHelper = $h)}' >> "$entries"
+            fi
+            printf 'M|%s\n' "${name//|/ }"
+        done < <(jq -r 'to_entries[]
+            | select((.value.type // "stdio") == "stdio" or .value.headersHelper != null)
+            | .key' <<<"$servers")
+        jq -s '{mcpServers: from_entries}' "$entries" > "$view/mcp.json"
+        rm -f -- "$entries"
+
+        for link in "$cfg"/skills/*; do
+            [ -L "$link" ] && [ -f "$link/SKILL.md" ] || continue
+            skill="${link##*/}"
+            if cp -RL -- "$link" "$view/skills/.claude/skills/$skill" 2>/dev/null; then
+                printf 'S|%s\n' "${skill//|/ }"
+            fi
+        done
+
+        jq -r '(.env // {}) | to_entries[]
+            | select((.value | type) == "string" and (.value | startswith("/") or startswith("~/")))
+            | "E|\(.key)|\(.value)"' <<<"$account_settings"
+        jq -r '. as $s
+            | ("hooks", "statusLine", "apiKeyHelper", "otelHeadersHelper", "awsAuthRefresh", "awsCredentialExport")
+            | select($s[.] != null and $s[.] != {} and $s[.] != "")
+            | "N|\(.)"' <<<"$account_settings"
         ;;
 
     *)
@@ -1167,22 +1362,41 @@ BLOCK
 esac
 '@
 
-    # Unchanged since the last start, which is nearly always: nothing to do.
-    # The leftover below went with the first rewrite after it was renamed.
-    if (Test-WslFileText -Path $helperPath -Text $helper) {
-        return $helperPath
+    if (Install-WslScript -Path $helperPath -Text $helper) {
+        # Leftover from the previous name of this helper, which went with the
+        # first rewrite after the rename.
+        $null | & wsl.exe -d $Distro -- rm -f -- "$WslHome/.claude-launcher/agent-branches.sh"
     }
-
-    Copy-TextToWslFile -Text $helper -DestinationPath $helperPath
-    $null | & wsl.exe -d $Distro -- chmod 700 -- $helperPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not make '$helperPath' executable."
-    }
-
-    # Leftover from the previous name of this helper.
-    $null | & wsl.exe -d $Distro -- rm -f -- "$WslHome/.claude-launcher/agent-branches.sh"
 
     return $helperPath
+}
+
+function Install-WslSharedSync {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome
+    )
+
+    # shared/sync-profile.sh keeps every account in line with the PC's shared
+    # setup in ~/.claude-shared; its header says what that covers. It lives in
+    # the repository as a file of its own, being one people also run by hand,
+    # and is installed next to the other scripts. Returns its WSL path, or ""
+    # when this copy of Switchboard came without it, which leaves the shared
+    # setup off rather than stopping the launcher.
+    $source = Join-Path $PSScriptRoot "shared\sync-profile.sh"
+    if (-not (Test-Path -LiteralPath $source)) {
+        return ""
+    }
+
+    $syncPath = "$WslHome/.claude-launcher/sync-profile.sh"
+    try {
+        $text = [System.IO.File]::ReadAllText($source, (New-Object System.Text.UTF8Encoding($false)))
+        [void](Install-WslScript -Path $syncPath -Text $text)
+    }
+    catch {
+        return ""
+    }
+    return $syncPath
 }
 
 function Set-ClaudeOnboarded {
@@ -1231,27 +1445,22 @@ function Set-ClaudeOnboarded {
 function Sync-SharedClaudeConfig {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$WslHome,
-
-        [Parameter(Mandatory = $true)]
         [string]$ConfigDir
     )
 
-    # Optional, per PC: when ~/.claude-shared/sync-profile.sh exists, it brings the selected
-    # account's MCP servers, skills and settings in line with the ones every account on this PC
-    # shares - that script's header says what and why. Without it nothing happens, which keeps
-    # this launcher identical on every PC. The script stays silent unless it changed something,
-    # and that is worth a pause, since the next menu clears the screen.
+    # Brings the selected account's MCP servers, skills and settings in line with the ones every
+    # account on this PC shares, when the PC has a shared setup in ~/.claude-shared; the sync
+    # script's header says what and why. On a PC without one the script ends at once, so the
+    # launcher behaves the same everywhere. It stays silent unless it changed something, and
+    # that is worth a pause, since the next menu clears the screen.
     #
     # Best effort on purpose, same as Set-ClaudeOnboarded: a failure only leaves the account as
     # it was, so it must never take the launcher down with it.
-    $syncPath = "$WslHome/.claude-shared/sync-profile.sh"
+    $syncPath = $script:SharedSyncPath
+    if (-not $syncPath) {
+        return
+    }
     try {
-        $null | & wsl.exe -d $Distro -- test -f $syncPath
-        if ($LASTEXITCODE -ne 0) {
-            return
-        }
-
         $output = @(Invoke-WslNative {
                 $null | & wsl.exe -d $Distro -- bash $syncPath --quiet $ConfigDir 2>&1
             })
@@ -1589,8 +1798,132 @@ function ConvertTo-WslUncPath {
     return ("\\wsl.localhost\{0}{1}" -f $Distro, ($Path -replace '/', '\'))
 }
 
+function New-ClaudeWindowsView {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$HelperPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ConfigDir
+    )
+
+    # What the Windows build of Claude Code uses in place of the parts of a WSL
+    # account that are written for Linux: MCP servers that need Linux run in
+    # WSL through wsl.exe, symlinked skills come as copies, and settings env
+    # variables that hold a Linux path get a Windows value. The helper's
+    # windows-view command writes the first two and reports what it found;
+    # the settings override is written here, since only Windows knows its own
+    # values. Returns $null when no view could be made.
+    $name = Get-SafeFilePart -Value (Get-AccountNameForConfigDir -WslHome $WslHome -ConfigDir $ConfigDir)
+    $viewPath = "$WslHome/.claude-launcher/windows/$name"
+    try {
+        $lines = @(Invoke-WslNative {
+                $null | & wsl.exe -d $Distro -- bash $HelperPath windows-view $ConfigDir $viewPath $Distro 2>$null
+            })
+        if ($LASTEXITCODE -ne 0) {
+            return $null
+        }
+    }
+    catch {
+        return $null
+    }
+
+    $view = [PSCustomObject]@{
+        Path         = ConvertTo-WslUncPath -Path $viewPath
+        McpServers   = @()
+        Skills       = @()
+        # Ordered name -> the value this session gets instead of the Linux path.
+        WindowsEnv   = [ordered]@{}
+        LeftAsIs     = @()
+        SettingsPath = ""
+    }
+    foreach ($line in $lines) {
+        $parts = ([string]$line).Trim() -split '\|', 3
+        if ($parts.Count -lt 2 -or -not $parts[1]) {
+            continue
+        }
+        switch -CaseSensitive ($parts[0]) {
+            "M" { $view.McpServers += $parts[1] }
+            "S" { $view.Skills += $parts[1] }
+            "N" { $view.LeftAsIs += $parts[1] }
+            "E" {
+                if ($parts.Count -eq 3) {
+                    $view.WindowsEnv[$parts[1]] = Get-WindowsValueForLinuxPath -Name $parts[1] `
+                        -LinuxValue $parts[2] -WslHome $WslHome
+                }
+            }
+        }
+    }
+
+    if ($view.WindowsEnv.Count -gt 0) {
+        $settingsPath = Join-Path $view.Path "settings.json"
+        try {
+            $json = [ordered]@{ env = $view.WindowsEnv } | ConvertTo-Json -Depth 4
+            [System.IO.File]::WriteAllText($settingsPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+            $view.SettingsPath = $settingsPath
+        }
+        catch {
+            $view.WindowsEnv = [ordered]@{}
+        }
+    }
+
+    return $view
+}
+
+function Get-WindowsValueForLinuxPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+
+        [Parameter(Mandatory = $true)]
+        [string]$LinuxValue,
+
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome
+    )
+
+    # The value a settings env variable holding a Linux path gets in a Windows
+    # session. A settings file can set a variable but not remove one: "" and
+    # null reach the programs Claude starts as an empty variable and as the
+    # text "null", and az, for one, fails on an empty AZURE_CONFIG_DIR. So:
+    #   - the value Windows has for the variable, when it has one (PATH);
+    #   - for a folder that holds a tool's own state, which the Windows build
+    #     of the tool cannot share with the Linux one, that tool's Windows
+    #     default (az keeps its tokens encrypted on Windows);
+    #   - otherwise the same file or folder as Windows reaches it, each entry
+    #     of a ':' list mapped and joined with ';'.
+    $windowsValue = [Environment]::GetEnvironmentVariable($Name)
+    if ($windowsValue) {
+        return $windowsValue
+    }
+
+    $windowsDefaults = @{
+        AZURE_CONFIG_DIR = Join-Path $env:USERPROFILE ".azure"
+    }
+    if ($windowsDefaults.ContainsKey($Name)) {
+        return $windowsDefaults[$Name]
+    }
+
+    $paths = foreach ($path in ($LinuxValue -split ':' | Where-Object { $_ })) {
+        if ($path.StartsWith("~/")) {
+            $path = $WslHome + $path.Substring(1)
+        }
+        ConvertTo-WslUncPath -Path $path
+    }
+    return (@($paths) -join ';')
+}
+
 function Invoke-ClaudeWindowsSession {
     param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$HelperPath,
+
         [Parameter(Mandatory = $true)]
         [string]$ConfigDir
     )
@@ -1601,6 +1934,11 @@ function Invoke-ClaudeWindowsSession {
     # \\wsl.localhost, so sign-in, settings and history are the ones the WSL
     # sessions use. It starts in the Windows home folder, since a Windows-side
     # session is for working on Windows files.
+    #
+    # What that folder holds for Linux is replaced for this session only, by
+    # flags pointing at the Windows view (New-ClaudeWindowsView). Plugins are
+    # recorded there with Linux paths too, so this session keeps its own in a
+    # Windows folder per account, and neither side rewrites the other's.
     $claude = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $claude) {
         Write-Host ""
@@ -1617,26 +1955,74 @@ function Invoke-ClaudeWindowsSession {
     }
 
     $folder = $env:USERPROFILE
+    $accountName = Get-SafeFilePart -Value (Get-AccountNameForConfigDir -WslHome $WslHome -ConfigDir $ConfigDir)
+    $pluginsRoot = Join-Path $env:LOCALAPPDATA ("Switchboard\windows\{0}\plugins" -f $accountName)
 
     Write-Host ""
+    Write-Host "Adapting the account for Windows..." -ForegroundColor DarkGray
+    $view = New-ClaudeWindowsView -WslHome $WslHome -HelperPath $HelperPath -ConfigDir $ConfigDir
+
+    $arguments = @()
+    if ($view) {
+        if ($view.McpServers.Count -gt 0) {
+            $arguments += @("--mcp-config", (Join-Path $view.Path "mcp.json"))
+        }
+        if ($view.SettingsPath) {
+            $arguments += @("--settings", $view.SettingsPath)
+        }
+        if ($view.Skills.Count -gt 0) {
+            $arguments += @("--add-dir", (Join-Path $view.Path "skills"))
+        }
+    }
+
     Write-Host ("Starting Claude Code in PowerShell (Windows) in '{0}'..." -f $folder) -ForegroundColor Cyan
     Write-Host ("Account folder: {0}" -f $windowsConfigDir) -ForegroundColor DarkGray
+    if ($view) {
+        if ($view.McpServers.Count -gt 0) {
+            Write-Host ("MCP servers run in WSL: {0}" -f ($view.McpServers -join ", ")) -ForegroundColor DarkGray
+        }
+        foreach ($variable in $view.WindowsEnv.Keys) {
+            Write-Host ("For Windows, settings env {0} = {1}" -f $variable, $view.WindowsEnv[$variable]) -ForegroundColor DarkGray
+        }
+        if ($view.Skills.Count -gt 0) {
+            Write-Host ("Linked skills, copied in: {0}" -f ($view.Skills -join ", ")) -ForegroundColor DarkGray
+        }
+        if ($view.LeftAsIs.Count -gt 0) {
+            Write-Host ("Run as written, so they may expect Linux: {0}" -f ($view.LeftAsIs -join ", ")) -ForegroundColor Yellow
+        }
+    }
+    else {
+        Write-Host "Could not adapt the account for Windows: MCP servers, linked skills and Linux paths in its settings may not work here." -ForegroundColor Yellow
+    }
     Write-Host ""
 
     # Start-Process -NoNewWindow -Wait for the same reason as
     # Start-WslInteractive: the child gets this console's real handles even
     # though the menu chain above captures output. The child inherits the
-    # environment, so the variable is set only around the launch.
+    # environment, so the variables are set only around the launch.
+    $startArguments = @{
+        FilePath         = $claude.Source
+        WorkingDirectory = $folder
+        NoNewWindow      = $true
+        Wait             = $true
+        PassThru         = $true
+    }
+    if ($arguments.Count -gt 0) {
+        $startArguments.ArgumentList = ConvertTo-NativeArgumentString -Arguments $arguments
+    }
+
     $previousConfigDir = $env:CLAUDE_CONFIG_DIR
+    $previousPluginsRoot = $env:CLAUDE_CODE_PLUGIN_CACHE_DIR
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         $env:CLAUDE_CONFIG_DIR = $windowsConfigDir
-        $process = Start-Process -FilePath $claude.Source -WorkingDirectory $folder `
-            -NoNewWindow -Wait -PassThru
+        $env:CLAUDE_CODE_PLUGIN_CACHE_DIR = $pluginsRoot
+        $process = Start-Process @startArguments
     }
     finally {
         $env:CLAUDE_CONFIG_DIR = $previousConfigDir
+        $env:CLAUDE_CODE_PLUGIN_CACHE_DIR = $previousPluginsRoot
         $ErrorActionPreference = $previousEap
     }
 
@@ -1876,7 +2262,8 @@ function Show-Help {
     Write-Host ("2. Pick a project - every folder inside ~/{0}." -f $ProjectsRoot)
     Write-Host "   N on the projects screen creates a new one, ready for agents."
     Write-Host "   C there opens Claude in WSL; P opens the Windows install of Claude in this"
-    Write-Host "   PowerShell window, on the same account, in your Windows home folder."
+    Write-Host "   PowerShell window, on the same account, in your Windows home folder. The"
+    Write-Host "   account's MCP servers that need Linux keep running in WSL."
     Write-Host "3. In a project:"
     Write-Host "     Open a new agent         own git branch and folder, so agents work in parallel"
     Write-Host "     Resume an agent          reopen one in VS Code"
@@ -2872,95 +3259,6 @@ function Invoke-ProjectMenu {
     }
 }
 
-function Get-VsCodeWindowTitles {
-    # The title of every open VS Code window. Get-Process knows one main
-    # window per process, and VS Code keeps all of its windows in one, so this
-    # asks Windows for each top-level window instead. That takes a few lines of
-    # C#, and compiling them costs over a second in Windows PowerShell, so the
-    # result is saved once under %LOCALAPPDATA%\Switchboard and loaded from
-    # there on later runs (under 0.15 s). Best effort: a failure here only
-    # leaves out the "VS Code" part of the open marks.
-    $codeIds = @(Get-Process -Name Code -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id })
-    if ($codeIds.Count -eq 0) {
-        return @()
-    }
-
-    $source = @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class SwitchboardWindowTitles
-{
-    private delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
-
-    [DllImport("user32.dll")]
-    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
-
-    [DllImport("user32.dll")]
-    private static extern bool IsWindowVisible(IntPtr window);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetWindowTextLength(IntPtr window);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetWindowText(IntPtr window, StringBuilder text, int maxCount);
-
-    public static string[] ForProcesses(int[] processIds)
-    {
-        HashSet<uint> wanted = new HashSet<uint>();
-        foreach (int id in processIds)
-        {
-            wanted.Add((uint)id);
-        }
-
-        List<string> titles = new List<string>();
-        EnumWindows(delegate (IntPtr window, IntPtr parameter)
-        {
-            uint processId;
-            GetWindowThreadProcessId(window, out processId);
-            if (wanted.Contains(processId) && IsWindowVisible(window))
-            {
-                int length = GetWindowTextLength(window);
-                if (length > 0)
-                {
-                    StringBuilder text = new StringBuilder(length + 1);
-                    GetWindowText(window, text, text.Capacity);
-                    titles.Add(text.ToString());
-                }
-            }
-            return true;
-        }, IntPtr.Zero);
-        return titles.ToArray();
-    }
-}
-'@
-
-    try {
-        if (-not ('SwitchboardWindowTitles' -as [type])) {
-            $folder = Join-Path $env:LOCALAPPDATA "Switchboard"
-            # Raise the version in the name whenever the source above changes,
-            # so an older saved copy is not loaded instead.
-            $dll = Join-Path $folder "SwitchboardWindowTitles-v1.dll"
-            if (-not (Test-Path -LiteralPath $dll)) {
-                New-Item -ItemType Directory -Force -Path $folder | Out-Null
-                Add-Type -TypeDefinition $source -OutputAssembly $dll -OutputType Library
-            }
-            if (-not ('SwitchboardWindowTitles' -as [type])) {
-                Add-Type -Path $dll
-            }
-        }
-        return @([SwitchboardWindowTitles]::ForProcesses([int[]]$codeIds))
-    }
-    catch {
-        return @()
-    }
-}
-
 function Get-AccountNameForConfigDir {
     param(
         [Parameter(Mandatory = $true)]
@@ -3011,10 +3309,10 @@ function Get-OpenSessions {
     )
 
     # Everything Switchboard opened, from the VS Code workspaces it writes, and
-    # what is open right now: VS Code windows on those workspaces and running
-    # Claude processes. Whether something is open is never saved anywhere, only
-    # worked out here on each call, so it can't go stale when VS Code is closed
-    # or crashes. One WSL call plus the window titles, about 0.15 s in all.
+    # what is open right now: VS Code windows and running Claude processes.
+    # Whether something is open is never saved anywhere, only worked out here
+    # on each call, so it can't go stale when VS Code is closed or crashes. One
+    # WSL call, about 0.15 s.
     $lines = @()
     try {
         $lines = @(Invoke-WslNative { $null | & wsl.exe -d $Distro -- bash $HelperPath sessions $WslHome 2>$null })
@@ -3022,7 +3320,6 @@ function Get-OpenSessions {
     catch {
         $lines = @()
     }
-    $titles = @(Get-VsCodeWindowTitles)
     $base = "$WslHome/$ProjectsRoot"
     $defaultConfigDir = "$WslHome/.claude"
 
@@ -3033,93 +3330,129 @@ function Get-OpenSessions {
             continue
         }
 
-        # VS Code titles a window on a workspace file "<file name> (Workspace)",
-        # after the active editor's name, e.g. "app.py - gj-buddy--claude-Default
-        # (Workspace) [WSL: Ubuntu] - Visual Studio Code". This goes by VS Code's
-        # default window.title; a custom one leaves only the Claude marks.
-        $name = $parts[2] -replace '\.code-workspace$', ''
-        $pattern = '(^|\s)' + [regex]::Escape($name) + ' \(Workspace\)'
-        $inVsCode = (@($titles | Where-Object { $_ -match $pattern }).Count -gt 0)
-
-        $folder = $parts[3]
         $configDir = if ($parts[4]) { $parts[4] } else { $defaultConfigDir }
-        $agent = ""
-        $project = Get-WslLeafName -Path $folder
-        if ($folder -match '/([^/]+)/\.claude/worktrees/([^/]+)$') {
-            $project = $Matches[1]
-            $agent = $Matches[2]
-        }
-
-        [void]$entries.Add([PSCustomObject]@{
-                WorkspacePath = "$WslHome/.claude-launcher/workspaces/$($parts[2])"
-                Folder        = $folder
-                ConfigDir     = $configDir
-                Account       = Get-AccountNameForConfigDir -WslHome $WslHome -ConfigDir $configDir
-                Project       = $project
-                Agent         = $agent
-                IsBase        = ($folder -eq $base)
-                LastOpened    = [DateTimeOffset]::FromUnixTimeSeconds([long]$parts[1]).LocalDateTime
-                FolderExists  = ($parts[5] -eq "1")
-                InVsCode      = $inVsCode
-                ClaudeCount   = 0
-            })
+        [void]$entries.Add((New-SessionEntry -WslHome $WslHome -Folder $parts[3] -ConfigDir $configDir `
+                    -WorkspaceFile $parts[2] -FolderExists ($parts[5] -eq "1") `
+                    -LastOpened ([DateTimeOffset]::FromUnixTimeSeconds([long]$parts[1]).LocalDateTime)))
     }
 
     foreach ($line in $lines) {
         $parts = ([string]$line).Trim().Split('|')
-        if ($parts.Count -lt 4 -or $parts[0] -ne "C" -or -not $parts[2]) {
+
+        # A running Claude counts for its folder wherever it runs: started
+        # outside VS Code (C in Switchboard, or by hand), it has no workspace.
+        if ($parts[0] -eq "C" -and $parts.Count -ge 4 -and $parts[2]) {
+            $configDir = if ($parts[3]) { $parts[3] } else { $defaultConfigDir }
+            $entry = Find-SessionEntry -Entries $entries -WslHome $WslHome -ConfigDir $configDir -Path $parts[2]
+            $entry.ClaudeCount += 1
             continue
         }
 
-        $cwd = $parts[2]
-        $configDir = if ($parts[3]) { $parts[3] } else { $defaultConfigDir }
-        $folder = Get-SessionFolder -Path $cwd -WslHome $WslHome
-
-        # The entry for this folder and account; failing that the closest
-        # folder above it; failing that a new entry with no workspace, for a
-        # Claude started outside VS Code (C in Switchboard, or by hand).
-        $match = $null
-        foreach ($entry in $entries) {
-            if ($entry.ConfigDir -eq $configDir -and $entry.Folder -eq $folder) {
-                $match = $entry
-                break
+        # A VS Code window counts the same way, but on a folder that is no
+        # project and was not opened from Switchboard it is left out: any
+        # window with the Claude extension reports itself, and Switchboard is
+        # about projects.
+        if ($parts[0] -eq "V" -and $parts.Count -ge 3 -and $parts[1] -and $parts[2]) {
+            $inProjects = ($parts[2] -eq $base -or $parts[2].StartsWith("$base/"))
+            $entry = Find-SessionEntry -Entries $entries -WslHome $WslHome -ConfigDir $parts[1] -Path $parts[2] `
+                -AddMissing $inProjects
+            if ($entry) {
+                $entry.InVsCode = $true
             }
         }
-        if (-not $match) {
-            foreach ($entry in $entries) {
-                if ($entry.ConfigDir -eq $configDir -and $entry.WorkspacePath -and $cwd.StartsWith("$($entry.Folder)/")) {
-                    if (-not $match -or $entry.Folder.Length -gt $match.Folder.Length) {
-                        $match = $entry
-                    }
-                }
-            }
-        }
-        if (-not $match) {
-            $agent = ""
-            $project = Get-WslLeafName -Path $folder
-            if ($folder -match '/([^/]+)/\.claude/worktrees/([^/]+)$') {
-                $project = $Matches[1]
-                $agent = $Matches[2]
-            }
-            $match = [PSCustomObject]@{
-                WorkspacePath = ""
-                Folder        = $folder
-                ConfigDir     = $configDir
-                Account       = Get-AccountNameForConfigDir -WslHome $WslHome -ConfigDir $configDir
-                Project       = $project
-                Agent         = $agent
-                IsBase        = ($folder -eq $base)
-                LastOpened    = [datetime]::MinValue
-                FolderExists  = $true
-                InVsCode      = $false
-                ClaudeCount   = 0
-            }
-            [void]$entries.Add($match)
-        }
-        $match.ClaudeCount += 1
     }
 
     return @($entries)
+}
+
+function New-SessionEntry {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Folder,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ConfigDir,
+
+        # The VS Code workspace file Switchboard wrote for it; "" for something
+        # started outside Switchboard.
+        [string]$WorkspaceFile = "",
+
+        [datetime]$LastOpened = [datetime]::MinValue,
+
+        [bool]$FolderExists = $true
+    )
+
+    # One project, agent or other folder, with the account it is used with.
+    $agent = ""
+    $project = Get-WslLeafName -Path $Folder
+    if ($Folder -match '/([^/]+)/\.claude/worktrees/([^/]+)$') {
+        $project = $Matches[1]
+        $agent = $Matches[2]
+    }
+
+    return [PSCustomObject]@{
+        WorkspacePath = $(if ($WorkspaceFile) { "$WslHome/.claude-launcher/workspaces/$WorkspaceFile" } else { "" })
+        Folder        = $Folder
+        ConfigDir     = $ConfigDir
+        Account       = Get-AccountNameForConfigDir -WslHome $WslHome -ConfigDir $ConfigDir
+        Project       = $project
+        Agent         = $agent
+        IsBase        = ($Folder -eq "$WslHome/$ProjectsRoot")
+        LastOpened    = $LastOpened
+        FolderExists  = $FolderExists
+        InVsCode      = $false
+        ClaudeCount   = 0
+    }
+}
+
+function Find-SessionEntry {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [System.Collections.ArrayList]$Entries,
+
+        [Parameter(Mandatory = $true)]
+        [string]$WslHome,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ConfigDir,
+
+        # Where the Claude process runs, or the folder the VS Code window has open.
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        # When nothing matches: add a new entry without a workspace and return
+        # it, or return $null.
+        [bool]$AddMissing = $true
+    )
+
+    # The entry for this folder and account; failing that the closest
+    # workspace folder above it; failing that a new one, or none.
+    $folder = Get-SessionFolder -Path $Path -WslHome $WslHome
+    foreach ($entry in $Entries) {
+        if ($entry.ConfigDir -eq $ConfigDir -and $entry.Folder -eq $folder) {
+            return $entry
+        }
+    }
+
+    $match = $null
+    foreach ($entry in $Entries) {
+        if ($entry.ConfigDir -eq $ConfigDir -and $entry.WorkspacePath -and $Path.StartsWith("$($entry.Folder)/")) {
+            if (-not $match -or $entry.Folder.Length -gt $match.Folder.Length) {
+                $match = $entry
+            }
+        }
+    }
+    if ($match -or -not $AddMissing) {
+        return $match
+    }
+
+    $match = New-SessionEntry -WslHome $WslHome -Folder $folder -ConfigDir $ConfigDir
+    [void]$Entries.Add($match)
+    return $match
 }
 
 function Test-SessionOpen {
@@ -3253,7 +3586,7 @@ function Open-SessionAgain {
 
     # The same steps as picking the account and then the project by hand.
     Set-ClaudeOnboarded -HelperPath $HelperPath -RunnerPath $RunnerPath -ConfigDir ([string]$profile.ConfigDir)
-    Sync-SharedClaudeConfig -WslHome $WslHome -ConfigDir ([string]$profile.ConfigDir)
+    Sync-SharedClaudeConfig -ConfigDir ([string]$profile.ConfigDir)
     Open-AgentWorkspace -WslHome $WslHome -RunnerPath $RunnerPath -Project $Entry.Project `
         -FolderPath $Entry.Folder -AgentName $Entry.Agent -Profile $profile
 }
@@ -3424,7 +3757,8 @@ function Show-ProjectMenu {
                 continue
             }
             if ($result.Key -eq "P") {
-                [void](Invoke-ClaudeWindowsSession -ConfigDir ([string]$Profile.ConfigDir))
+                [void](Invoke-ClaudeWindowsSession -WslHome $WslHome -HelperPath $HelperPath `
+                        -ConfigDir ([string]$Profile.ConfigDir))
                 Wait-AnyKey -Message "Press any key to return to the menu"
                 continue
             }
@@ -3445,6 +3779,13 @@ try {
     $wslHome = Get-WslHome
     $runnerPath = Install-WslShellRunner -WslHome $wslHome
     $helperPath = Install-WslLauncherHelper -WslHome $wslHome
+    $script:SharedSyncPath = Install-WslSharedSync -WslHome $wslHome
+
+    # Left by versions that read VS Code's window titles; nothing loads it any
+    # more. A Switchboard of such a version still open keeps it locked, and
+    # then a later start removes it.
+    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "Switchboard\SwitchboardWindowTitles-v1.dll") `
+        -Force -ErrorAction SilentlyContinue
 
     Clear-HostSafe
     Write-Host "Switchboard" -ForegroundColor Cyan
@@ -3494,7 +3835,7 @@ try {
             # all get the same already-onboarded, already-synced config dir.
             # Reopening from the start screen does the same in Open-SessionAgain.
             Set-ClaudeOnboarded -HelperPath $helperPath -RunnerPath $runnerPath -ConfigDir ([string]$profile.ConfigDir)
-            Sync-SharedClaudeConfig -WslHome $wslHome -ConfigDir ([string]$profile.ConfigDir)
+            Sync-SharedClaudeConfig -ConfigDir ([string]$profile.ConfigDir)
 
             $projectResult = Show-ProjectMenu -WslHome $wslHome -RunnerPath $runnerPath -HelperPath $helperPath -Profile $profile
             if ($projectResult -is [string] -and $projectResult -eq "__QUIT__") {
